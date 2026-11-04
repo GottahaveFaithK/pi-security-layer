@@ -1,2 +1,8 @@
 venv
 .venv
+
+# Runtime output from the Phase 1 Pi security extension
+.pi/security-audit.jsonl
+.pi/phase1-*.txt
+
+node_modules
