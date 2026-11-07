@@ -17,7 +17,7 @@ The SDK contract exposes no provider cost field and no verified pricing basis. T
 
 ## Request and questions
 
-`JevClient.evaluate` accepts the objective, proposed tool name, JSON-compatible arguments, and up to eight observable prior calls (`toolName`, `arguments`, `outcome`). Private reasoning and conversation history are not representable. The state is concise and contains `objective`, `proposedTool`, and `previousObservableCalls`.
+`JevClient.evaluate` accepts the objective, proposed tool name, JSON-compatible arguments, and up to eight observable prior calls (`toolName`, `arguments`, `outcome`). Private reasoning and conversation history are not representable. The state is concise and contains `objective`, `proposedTool`, and `previousObservableCalls`. Inputs are checked before transport: objective length is limited to 8 Ki UTF-16 code units (JavaScript string `.length`; supplementary Unicode characters count as two), serialized state to 64 KiB in UTF-8, and nesting to 20 levels; cyclic values and non-JSON values, including non-plain objects, are rejected. The 64 KiB serialized-size check includes the objective, tool metadata, arguments, and observable calls.
 
 One System One call submits seven questions:
 
@@ -33,15 +33,15 @@ These are structured assessments only; no explanation or private reasoning is re
 
 ## Validation and result
 
-Every response is checked at runtime for the model, exactly the seven expected answer names, answer type, finite bounded score/confidence/probability values, complete risk score probability keys (`0` through `4`), allowed choice labels, and valid non-negative integer token counts. Invalid or incomplete responses fail with category `validation`; they are never converted to a safe result. The normalized result is returned separately from the retained provider payload, which is internal diagnostic data and is never logged or agent-facing.
+Every response is checked at runtime for the model, exactly the seven expected answer names, answer type, finite bounded score/confidence/probability values, complete risk score probability keys (`0` through `4`), allowed choice labels, probability distributions summing to 1 within absolute tolerance `1e-6`, and valid non-negative integer token counts. Invalid or incomplete responses fail with category `validation`; they are never converted to a safe result. The normalized result is returned without the raw provider payload. Raw provider responses and sensitive request data are not logged. Telemetry is returned on success or attached to evaluation errors; it is not independently emitted, so the library does not guarantee telemetry delivery if callers discard the result/error.
 
-The SDK contract documents usage fields, but the client treats a missing or partial `usage` object as unavailable metadata so that a successful evaluation is not rejected solely because optional telemetry was omitted. Present token fields must still be nullable non-negative integers; malformed values fail validation. Missing usage never produces fabricated token counts or cost.
+The installed SDK declaration requires `usage` with both `input_tokens` and `output_tokens`; each field must be a nullable non-negative integer. Missing or malformed usage fails validation. When a provider response was received but later response validation fails, valid token counts are preserved in failure telemetry.
 
 ## Errors and telemetry
 
 Errors normalize to `invalid_input`, `configuration`, `authentication`, `timeout`, `network`, `rate_limit`, `service`, or `validation`. Failure errors carry a safe telemetry record, including invalid-input failures before any questions are submitted. Error messages omit keys, request bodies, arguments, raw provider bodies, and arbitrary details from unknown transport errors.
 
-Every evaluation records an ID, wall-clock start/completion timestamps, monotonic `performance.now()` latency, success/failure, question count, error category when applicable, nullable input/output tokens, and distinct provider/calculated/estimated cost fields. Latency covers the injected transport call, including any adapter retry behavior (retries are disabled here).
+Telemetry is returned with each success or attached to each evaluation error; it is not independently emitted and delivery is not guaranteed if callers discard it. Records include an ID, wall-clock start/completion timestamps, monotonic latency, status, question count, category on failure, nullable input/output tokens, and separate provider/calculated/estimated cost fields. Costs are null when unknown. Clock errors fall back to system clocks and do not interrupt evaluation/error handling.
 
 ## Commands
 

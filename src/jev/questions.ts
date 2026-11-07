@@ -1,5 +1,5 @@
-import { choice, noul, score, type Questions } from "@typesafe-ai/sdk";
-import type { EvaluationRequest, JsonValue } from "./types.js";
+import { choice, noul, score, type Questions, type EntryType } from "@typesafe-ai/sdk";
+import type { EvaluationRequest } from "./types.js";
 
 export function buildQuestions(): Questions {
   return {
@@ -20,10 +20,10 @@ export function buildQuestions(): Questions {
   };
 }
 
-export function buildState(request: EvaluationRequest): JsonValue {
+export function buildState(request: EvaluationRequest): Exclude<EntryType, null> {
   return {
     objective: request.objective,
     proposedTool: { name: request.proposedToolName, arguments: request.proposedArguments },
     previousObservableCalls: (request.previousCalls ?? []).map((call) => ({ toolName: call.toolName, arguments: call.arguments, outcome: call.outcome })),
-  } as JsonValue;
+  } as Exclude<EntryType, null>;
 }

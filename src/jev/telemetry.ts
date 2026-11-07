@@ -9,20 +9,51 @@ export const unavailableUsage = (): UsageTelemetry => ({
 export interface TelemetryClock { now(): number; wallClock(): string; }
 export const systemClock: TelemetryClock = { now: () => performance.now(), wallClock: () => new Date().toISOString() };
 
-export class TelemetryTimer {
-  readonly evaluationId: string;
-  readonly startedAt: string;
-  private readonly started: number;
-  constructor(private readonly clock: TelemetryClock = systemClock, evaluationId = crypto.randomUUID()) {
-    this.evaluationId = evaluationId;
-    this.startedAt = clock.wallClock();
-    this.started = clock.now();
+export function createTelemetryTimer(clock: TelemetryClock = systemClock): { finish(status: "success" | "failure", questionCount: number, usage: UsageTelemetry, errorCategory?: string): TelemetryRecord } {
+  const evaluationId = crypto.randomUUID();
+  let clockUsable = true;
+  let startedAt: string;
+  let started: number;
+  try {
+    startedAt = clock.wallClock();
+  } catch {
+    clockUsable = false;
+    startedAt = new Date().toISOString();
   }
-  finish(status: "success" | "failure", questionCount: number, usage: UsageTelemetry, errorCategory?: string): TelemetryRecord {
-    return {
-      evaluationId: this.evaluationId, startedAt: this.startedAt, completedAt: this.clock.wallClock(),
-      latencyMs: Math.max(0, this.clock.now() - this.started), status, questionCount, usage,
-      ...(errorCategory ? { errorCategory } : {}),
-    };
+  try {
+    started = clock.now();
+  } catch {
+    clockUsable = false;
+    started = performance.now();
   }
+  let finished: TelemetryRecord | undefined;
+  return {
+    finish(status, questionCount, usage, errorCategory) {
+      if (finished) return finished;
+      let completedAt = "";
+      let ended = 0;
+      if (clockUsable) {
+        try {
+          completedAt = clock.wallClock();
+        } catch {
+          clockUsable = false;
+        }
+      }
+      if (!clockUsable) completedAt = new Date().toISOString();
+      if (clockUsable) {
+        try {
+          ended = clock.now();
+        } catch {
+          clockUsable = false;
+        }
+      }
+      if (!clockUsable) ended = performance.now();
+      const latencyMs = clockUsable && Number.isFinite(ended - started) ? Math.max(0, ended - started) : 0;
+      finished = {
+        evaluationId, startedAt, completedAt, latencyMs, status, questionCount, usage,
+        ...(errorCategory ? { errorCategory } : {}),
+      };
+      return finished;
+    },
+  };
 }

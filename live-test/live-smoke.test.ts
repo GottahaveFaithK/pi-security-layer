@@ -23,7 +23,7 @@ test("gated TypeSafe Jev live smoke test", { skip: !enabled }, async () => {
     }}).telemetry : undefined;
     const validationFailed = category === "validation";
     const transportFailed = category === "network" || category === "timeout";
-    const providerFailed = !validationFailed && !transportFailed && category !== "configuration";
+    const providerFailed = category === "authentication" || category === "rate_limit" || category === "service";
     console.error(JSON.stringify({
       // Validation means the provider responded, even though its payload was rejected locally.
       connectivity: validationFailed || providerFailed ? "ok" : "failed",

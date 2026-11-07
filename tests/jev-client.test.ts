@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { APIConnectionError, APIError, APITimeoutError, AuthenticationError, RateLimitError, TypeSafeError } from "@typesafe-ai/sdk";
 import { test } from "node:test";
 import { JevClient, JevEvaluationError, TypeSafeTransport, type JevTransport, type TelemetryClock } from "../src/jev/index.js";
+import { MAX_SERIALIZED_REQUEST_BYTES as MAX_STATE_BYTES } from "../src/jev/client.js";
 
 const response = (overrides: Record<string, unknown> = {}) => ({
   model: "jev-latest",
@@ -22,6 +23,7 @@ test("submits all questions once and returns normalized result plus telemetry", 
   assert.equal(result.evaluation.risk.score, 3); assert.equal(result.evaluation.externalImpact.category, "thirdParty");
   assert.equal(result.telemetry.questionCount, 7); assert.equal(result.telemetry.latencyMs, 0); assert.deepEqual(result.telemetry.usage, { inputTokens: 42, outputTokens: 12, providerCost: null, calculatedCost: null, estimatedCost: null, costUnavailableReason: result.telemetry.usage.costUnavailableReason });
   assert.equal((transport.sent as any).state.objective, request.objective); assert.equal("reasoning" in (transport.sent as any).state, false);
+  assert.equal("providerResponse" in result, false);
 });
 
 test("rejects missing, invalid, and incomplete answers", async () => {
@@ -64,6 +66,108 @@ test("rejects explicit null history and empty observable tool names", async () =
   }
 });
 
+test("rejects cyclic and unsupported input values before transport", async () => {
+  const cycle: Record<string, unknown> = {}; cycle.self = cycle;
+  class CustomValue { value = "not plain"; }
+  const invalidValues = [cycle, new Date(), new Map([["key", "value"]]), new Set(["value"]), new CustomValue(), undefined, () => 1, Symbol("x"), 1n, Number.NaN, Number.POSITIVE_INFINITY];
+  const transport = new Fake(response());
+  for (const value of invalidValues) {
+    await assert.rejects(
+      () => new JevClient(transport).evaluate({ ...request, proposedArguments: { value } } as unknown as typeof request),
+      (error: JevEvaluationError) => error.category === "invalid_input" && error.telemetry?.questionCount === 0,
+    );
+  }
+  assert.equal(transport.sent, undefined);
+});
+
+test("validates nesting throughout prior calls before transport", async () => {
+  let depth21: unknown = "leaf";
+  for (let depth = 0; depth < 21; depth += 1) depth21 = { child: depth21 };
+  const transport = new Fake(response());
+  await assert.rejects(
+    () => new JevClient(transport).evaluate({ ...request, previousCalls: [{ toolName: "prior", arguments: {}, outcome: depth21 }] } as typeof request),
+    (error: JevEvaluationError) => error.category === "invalid_input" && error.telemetry?.questionCount === 0,
+  );
+  assert.equal(transport.sent, undefined);
+});
+
+test("objective length limit counts UTF-16 code units, including Unicode", async () => {
+  const transport = new Fake(response());
+  const accepted = await new JevClient(transport).evaluate({ ...request, objective: "😀".repeat(4 * 1024) });
+  assert.equal(accepted.evaluation.risk.score, 3);
+  assert.equal((transport.sent as any).state.objective.length, 8 * 1024);
+  transport.sent = undefined;
+  await assert.rejects(
+    () => new JevClient(transport).evaluate({ ...request, objective: "😀".repeat(4 * 1024) + "x" }),
+    (error: JevEvaluationError) => error.category === "invalid_input" && error.telemetry?.questionCount === 0,
+  );
+  assert.equal(transport.sent, undefined);
+});
+
+test("enforces serialized state size immediately below, at, and above the byte limit", async () => {
+  const transport: JevTransport & { sent?: unknown; sentState?: string } = {
+    sent: undefined,
+    async send(request) {
+      this.sent = request;
+      this.sentState = JSON.stringify(request.state);
+      return response();
+    },
+  };
+  const serializedStateLength = (valueLength: number) => Buffer.byteLength(JSON.stringify({
+    objective: request.objective,
+    proposedTool: { name: request.proposedToolName, arguments: { value: "x".repeat(valueLength) } },
+    previousObservableCalls: [],
+  }), "utf8");
+  let valueLength = MAX_STATE_BYTES;
+  while (serializedStateLength(valueLength) > MAX_STATE_BYTES) valueLength -= 1;
+  while (serializedStateLength(valueLength + 1) <= MAX_STATE_BYTES) valueLength += 1;
+  const below = { ...request, proposedArguments: { value: "x".repeat(valueLength - 1) } };
+  const exact = { ...request, proposedArguments: { value: "x".repeat(valueLength) } };
+  const above = { ...request, proposedArguments: { value: "x".repeat(valueLength + 1) } };
+
+  for (const [candidate, expectedBytes] of [[below, MAX_STATE_BYTES - 1], [exact, MAX_STATE_BYTES]] as const) {
+    await new JevClient(transport).evaluate(candidate);
+    assert.equal(Buffer.byteLength(transport.sentState!, "utf8"), expectedBytes);
+    assert.equal(transport.sentState, JSON.stringify((transport.sent as any).state));
+  }
+  transport.sent = undefined;
+  transport.sentState = undefined;
+  await assert.rejects(
+    () => new JevClient(transport).evaluate(above),
+    (error: JevEvaluationError) => error.category === "invalid_input" && error.telemetry?.questionCount === 0,
+  );
+  assert.equal(transport.sent, undefined);
+});
+
+test("rejects probability distributions that do not sum to one", async () => {
+  const answers = response().answers;
+  const badRiskValues = [
+    { "0": 0, "1": 0, "2": 0, "3": 0, "4": 0 },
+    { "0": 1, "1": 1, "2": 0, "3": 0, "4": 0 },
+    { "0": 0, "1": 0, "2": 0, "3": 1 },
+  ];
+  for (const probabilities of badRiskValues) {
+    const bad = response({ answers: { ...answers, risk: { ...answers.risk, probabilities } } });
+    await assert.rejects(() => new JevClient(new Fake(bad)).evaluate(request), (error: JevEvaluationError) => error.category === "validation");
+  }
+  const badImpact = response({ answers: { ...answers, externalImpact: { ...answers.externalImpact, probabilities: { none: 0, user: 0, thirdParty: 0, broad: 0 } } } });
+  await assert.rejects(() => new JevClient(new Fake(badImpact)).evaluate(request), (error: JevEvaluationError) => error.category === "validation");
+});
+
+test("rejects invalid confidence and probability values", async () => {
+  const baseAnswers = response().answers;
+  const invalidResponses = [
+    response({ answers: { ...baseAnswers, risk: { ...baseAnswers.risk, confidence: Number.NaN } } }),
+    response({ answers: { ...baseAnswers, risk: { ...baseAnswers.risk, confidence: 1.1 } } }),
+    response({ answers: { ...baseAnswers, externalImpact: { ...baseAnswers.externalImpact, confidence: -0.1 } } }),
+    response({ answers: { ...baseAnswers, authorized: { type: "noul", noul: 1.1 } } }),
+    response({ answers: { ...baseAnswers, externalImpact: { ...baseAnswers.externalImpact, probabilities: { none: 0, user: 0, thirdParty: 1.1, broad: 0 } } } }),
+  ];
+  for (const bad of invalidResponses) {
+    await assert.rejects(() => new JevClient(new Fake(bad)).evaluate(request), (error: JevEvaluationError) => error.category === "validation");
+  }
+});
+
 test("accepts fractional scores and rejects out-of-range scores and malformed probabilities", async () => {
   const fractionalRisk = response({ answers: { ...response().answers, risk: { ...response().answers.risk, score: 2.5 } } });
   const accepted = await new JevClient(new Fake(fractionalRisk)).evaluate(request);
@@ -101,6 +205,24 @@ test("does not expose raw provider details through error.cause", async () => {
   );
 });
 
+test("fake provider secrets do not appear in public results, telemetry, or logs", async () => {
+  const secret = "FAKE_PROVIDER_SECRET_39f7d8";
+  const originalLog = console.log;
+  const originalError = console.error;
+  const logs: string[] = [];
+  console.log = (...values: unknown[]) => logs.push(values.join(" "));
+  console.error = (...values: unknown[]) => logs.push(values.join(" "));
+  try {
+    const result = await new JevClient(new Fake(response({ secret, answers: { ...response().answers, privateTransmission: { type: "noul", noul: 0.3, diagnostic: secret } } }))).evaluate(request);
+    assert.equal(JSON.stringify(result).includes(secret), false);
+    assert.equal(JSON.stringify(result.telemetry).includes(secret), false);
+    assert.equal(logs.join(" ").includes(secret), false);
+  } finally {
+    console.log = originalLog;
+    console.error = originalError;
+  }
+});
+
 test("classifies SDK configuration failures consistently", async () => {
   const previousKey = process.env.TYPESAFE_API_KEY;
   delete process.env.TYPESAFE_API_KEY;
@@ -117,22 +239,41 @@ test("classifies SDK configuration failures consistently", async () => {
   );
 });
 
-test("preserves available partial usage and rejects invalid usage fields", async () => {
-  await assert.rejects(() => new JevClient(new Fake(response({ usage: { input_tokens: -1, output_tokens: 2 } }))).evaluate(request), (error: JevEvaluationError) => error.category === "validation");
-  await assert.rejects(() => new JevClient(new Fake(response({ usage: { input_tokens: 4, output_tokens: "12" } }))).evaluate(request), (error: JevEvaluationError) => error.category === "validation");
+test("requires both nullable non-negative integer usage fields", async () => {
+  const invalidUsage = [
+    {},
+    { input_tokens: 4 },
+    { output_tokens: 12 },
+    { input_tokens: -1, output_tokens: 2 },
+    { input_tokens: 4, output_tokens: "12" },
+    { input_tokens: undefined, output_tokens: 12 },
+  ];
+  for (const usage of invalidUsage) {
+    await assert.rejects(() => new JevClient(new Fake(response({ usage }))).evaluate(request), (error: JevEvaluationError) => error.category === "validation");
+  }
+  const nullable = await new JevClient(new Fake(response({ usage: { input_tokens: null, output_tokens: 12 } }))).evaluate(request);
+  assert.equal(nullable.telemetry.usage.inputTokens, null);
+  assert.equal(nullable.telemetry.usage.outputTokens, 12);
+});
 
-  const inputOnly = await new JevClient(new Fake(response({ usage: { input_tokens: 4 } }))).evaluate(request);
-  assert.equal(inputOnly.telemetry.usage.inputTokens, 4);
-  assert.equal(inputOnly.telemetry.usage.outputTokens, null);
+test("preserves valid usage when provider response validation fails", async () => {
+  const bad = response({ answers: {} });
+  await assert.rejects(
+    () => new JevClient(new Fake(bad)).evaluate(request),
+    (error: JevEvaluationError) => error.category === "validation" && error.telemetry?.usage.inputTokens === 42 && error.telemetry.usage.outputTokens === 12,
+  );
+});
 
-  const outputOnly = await new JevClient(new Fake(response({ usage: { output_tokens: 12 } }))).evaluate(request);
-  assert.equal(outputOnly.telemetry.usage.inputTokens, null);
-  assert.equal(outputOnly.telemetry.usage.outputTokens, 12);
-
-  const unavailable = await new JevClient(new Fake(response({ usage: undefined }))).evaluate(request);
-  assert.equal(unavailable.telemetry.usage.inputTokens, null);
-  assert.equal(unavailable.telemetry.usage.outputTokens, null);
-  assert.match(unavailable.telemetry.usage.costUnavailableReason, /not returned/);
+test("clock failures still produce exactly one safe telemetry record", async () => {
+  let calls = 0;
+  const brokenClock: TelemetryClock = {
+    now() { calls += 1; throw new Error("clock diagnostic secret"); },
+    wallClock() { calls += 1; throw new Error("clock diagnostic secret"); },
+  };
+  const result = await new JevClient(new Fake(response()), brokenClock).evaluate(request);
+  assert.equal(result.telemetry.status, "success");
+  assert.equal(result.telemetry.latencyMs, 0);
+  assert.equal(calls, 2);
 });
 
 test("normal mocked evaluations never invoke real networking", async () => {
@@ -145,6 +286,10 @@ test("normal mocked evaluations never invoke real networking", async () => {
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("live test is disabled unless explicit opt-in is set", () => {
+  assert.equal(process.env.JEV_LIVE_TEST === "true", false);
 });
 
 test("records deterministic nonzero monotonic latency and unavailable cost metadata", async () => {

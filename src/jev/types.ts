@@ -57,8 +57,6 @@ export interface TelemetryRecord {
 export interface EvaluationResponse {
   evaluation: NormalizedEvaluation;
   telemetry: TelemetryRecord;
-  /** Provider payload is retained for internal diagnostics; it is never logged or agent-facing. */
-  providerResponse: unknown;
 }
 
 export type JevRequest = SystemOneRequest;

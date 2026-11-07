@@ -1,46 +1,109 @@
 import { APIConnectionError, APIError, APITimeoutError, AuthenticationError, RateLimitError, TypeSafeError } from "@typesafe-ai/sdk";
 import { buildQuestions, buildState } from "./questions.js";
 import { JevEvaluationError } from "./errors.js";
-import { TelemetryTimer, unavailableUsage, type TelemetryClock } from "./telemetry.js";
+import { createTelemetryTimer, unavailableUsage, type TelemetryClock } from "./telemetry.js";
 import { MAX_OBSERVABLE_CALLS, QUESTION_NAMES, type EvaluationRequest, type EvaluationResponse, type ExternalImpact, type JsonValue, type NormalizedEvaluation, type UsageTelemetry } from "./types.js";
 import type { JevTransport } from "./transport.js";
 
+/** Maximum objective length in UTF-16 code units (JavaScript string.length), not UTF-8 bytes. */
+export const MAX_OBJECTIVE_LENGTH = 8 * 1024;
+export const MAX_SERIALIZED_REQUEST_BYTES = 64 * 1024;
+export const MAX_INPUT_NESTING_DEPTH = 20;
+export const PROBABILITY_SUM_TOLERANCE = 1e-6;
+
 const externalCategories: ExternalImpact[] = ["none", "user", "thirdParty", "broad"];
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const isPlainObject = (value: object): boolean => {
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+};
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 const probability = (value: unknown, name: string): number => {
   if (!finite(value) || value < 0 || value > 1) throw new JevEvaluationError("validation", `${name} must be a number from 0 to 1.`);
   return value;
 };
+
+function safeUsage(raw: unknown): UsageTelemetry {
+  try {
+    return usageOf(isRecord(raw) ? raw.usage : undefined);
+  } catch {
+    return unavailableUsage();
+  }
+}
+
+function validateProbabilityDistribution(values: Record<string, unknown>, keys: readonly string[], name: string): Record<string, number> {
+  const actual = Object.keys(values).sort();
+  const expected = [...keys].sort();
+  if (actual.length !== expected.length || !actual.every((key, index) => key === expected[index])) {
+    throw new JevEvaluationError("validation", `${name} must contain exactly the expected probability keys.`);
+  }
+  const normalized = Object.fromEntries(keys.map((key) => [key, probability(values[key], `${name}.${key}`)])) as Record<string, number>;
+  const sum = Object.values(normalized).reduce((total, value) => total + value, 0);
+  if (Math.abs(sum - 1) > PROBABILITY_SUM_TOLERANCE) {
+    throw new JevEvaluationError("validation", `${name} must sum to 1 within tolerance ${PROBABILITY_SUM_TOLERANCE}.`);
+  }
+  return normalized;
+}
 const confidence = (value: unknown, name: string): number => probability(value, name);
 
 function validateInput(request: EvaluationRequest): void {
-  if (!request || typeof request.objective !== "string" || !request.objective.trim() || typeof request.proposedToolName !== "string" || !request.proposedToolName.trim()) {
-    throw new JevEvaluationError("invalid_input", "objective and proposedToolName must be non-empty strings.");
+  if (!request || typeof request.objective !== "string" || !request.objective.trim() || request.objective.length > MAX_OBJECTIVE_LENGTH || typeof request.proposedToolName !== "string" || !request.proposedToolName.trim()) {
+    throw new JevEvaluationError("invalid_input", `objective must be non-empty and at most ${MAX_OBJECTIVE_LENGTH} characters; proposedToolName must be non-empty.`);
   }
   if ("previousCalls" in request && request.previousCalls === null) {
     throw new JevEvaluationError("invalid_input", "previousCalls must be an array when provided.");
   }
   const calls = request.previousCalls ?? [];
   if (!Array.isArray(calls) || calls.length > MAX_OBSERVABLE_CALLS) throw new JevEvaluationError("invalid_input", `previousCalls must contain at most ${MAX_OBSERVABLE_CALLS} entries.`);
-  const validJson = (value: unknown): value is JsonValue => {
+
+  const ancestors = new Set<object>();
+  const validJson = (value: unknown, depth = 0): value is JsonValue => {
+    if (depth > MAX_INPUT_NESTING_DEPTH) return false;
     if (value === null || typeof value === "string" || typeof value === "boolean") return true;
     if (typeof value === "number") return Number.isFinite(value);
-    if (Array.isArray(value)) return value.every(validJson);
-    return isRecord(value) && Object.values(value).every(validJson);
+    if (Array.isArray(value) || isRecord(value)) {
+      if (!Array.isArray(value) && !isPlainObject(value)) return false;
+      if (ancestors.has(value)) return false;
+      ancestors.add(value);
+      const valid = Array.isArray(value)
+        ? value.every((entry) => validJson(entry, depth + 1))
+        : Object.values(value).every((entry) => validJson(entry, depth + 1));
+      ancestors.delete(value);
+      return valid;
+    }
+    return false;
   };
-  if (!validJson(request.proposedArguments) || !calls.every((call) => isRecord(call) && typeof call.toolName === "string" && call.toolName.trim().length > 0 && validJson(call.arguments) && validJson(call.outcome))) {
-    throw new JevEvaluationError("invalid_input", "arguments and observable call fields must be JSON-compatible values; tool names must be non-empty strings.");
+
+  const state = {
+    objective: request.objective,
+    proposedTool: { name: request.proposedToolName, arguments: request.proposedArguments },
+    previousObservableCalls: calls.map((call) => ({ toolName: call?.toolName, arguments: call?.arguments, outcome: call?.outcome })),
+  };
+  if (!validJson(state)) throw new JevEvaluationError("invalid_input", `Request values must be finite JSON data with no cycles and nesting no deeper than ${MAX_INPUT_NESTING_DEPTH}.`);
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(state);
+  } catch {
+    throw new JevEvaluationError("invalid_input", "Request values could not be serialized as JSON.");
+  }
+  if (Buffer.byteLength(serialized, "utf8") > MAX_SERIALIZED_REQUEST_BYTES) {
+    throw new JevEvaluationError("invalid_input", `Serialized request must not exceed ${MAX_SERIALIZED_REQUEST_BYTES} bytes.`);
+  }
+  if (!calls.every((call) => isRecord(call) && typeof call.toolName === "string" && call.toolName.trim().length > 0)) {
+    throw new JevEvaluationError("invalid_input", "Observable tool names must be non-empty strings.");
   }
 }
 
 function usageOf(raw: unknown): UsageTelemetry {
-  if (!isRecord(raw)) return unavailableUsage();
-  const check = (value: unknown): number | null => value === null ? null : (Number.isInteger(value) && (value as number) >= 0 ? value as number : NaN);
-  const inputTokens = "input_tokens" in raw ? check(raw.input_tokens) : null;
-  const outputTokens = "output_tokens" in raw ? check(raw.output_tokens) : null;
-  if (Number.isNaN(inputTokens) || Number.isNaN(outputTokens)) throw new JevEvaluationError("validation", "usage token counts are invalid.");
-  return { ...unavailableUsage(), inputTokens, outputTokens };
+  if (!isRecord(raw) || !("input_tokens" in raw) || !("output_tokens" in raw)) {
+    throw new JevEvaluationError("validation", "Provider response usage must contain input_tokens and output_tokens.");
+  }
+  const check = (value: unknown): number | null => {
+    if (value === null) return null;
+    if (typeof value === "number" && Number.isInteger(value) && value >= 0) return value;
+    throw new JevEvaluationError("validation", "usage token counts must be nullable non-negative integers.");
+  };
+  return { ...unavailableUsage(), inputTokens: check(raw.input_tokens), outputTokens: check(raw.output_tokens) };
 }
 
 function validateResponse(raw: unknown): NormalizedEvaluation {
@@ -55,24 +118,15 @@ function validateResponse(raw: unknown): NormalizedEvaluation {
     return { probability: probability(answer.noul, `${name}.noul`), confidence: null };
   };
   const risk = answers.risk;
-  if (!isRecord(risk) || risk.type !== "score" || !finite(risk.score) || risk.score < 0 || risk.score > 4 || !Number.isFinite(risk.confidence)) throw new JevEvaluationError("validation", "risk score response is invalid.");
+  if (!isRecord(risk) || risk.type !== "score" || !finite(risk.score) || risk.score < 0 || risk.score > 4) throw new JevEvaluationError("validation", "risk score response is invalid.");
   if (!isRecord(risk.probabilities)) throw new JevEvaluationError("validation", "risk probabilities are missing.");
   const expectedRiskProbabilityKeys = ["0", "1", "2", "3", "4"];
-  const actualRiskProbabilityKeys = Object.keys(risk.probabilities).sort();
-  if (actualRiskProbabilityKeys.length !== expectedRiskProbabilityKeys.length || !actualRiskProbabilityKeys.every((key, index) => key === expectedRiskProbabilityKeys[index])) {
-    throw new JevEvaluationError("validation", "risk probabilities must contain exactly the score keys 0 through 4.");
-  }
-  for (const key of expectedRiskProbabilityKeys) probability(risk.probabilities[key], `risk.probabilities.${key}`);
+  validateProbabilityDistribution(risk.probabilities, expectedRiskProbabilityKeys, "risk.probabilities");
   const impact = answers.externalImpact;
   if (!isRecord(impact) || impact.type !== "choice" || typeof impact.choice !== "string" || !externalCategories.includes(impact.choice as ExternalImpact)) throw new JevEvaluationError("validation", "external impact response is invalid.");
   const probabilities = impact.probabilities;
   if (!isRecord(probabilities)) throw new JevEvaluationError("validation", "external impact probabilities are missing.");
-  const actualImpactProbabilityKeys = Object.keys(probabilities).sort();
-  const expectedImpactProbabilityKeys = [...externalCategories].sort();
-  if (actualImpactProbabilityKeys.length !== expectedImpactProbabilityKeys.length || !actualImpactProbabilityKeys.every((key, index) => key === expectedImpactProbabilityKeys[index])) {
-    throw new JevEvaluationError("validation", "external impact probabilities must contain exactly the configured categories.");
-  }
-  const impactProbabilities = Object.fromEntries(externalCategories.map((category) => [category, probability(probabilities[category], `externalImpact.probabilities.${category}`)])) as Record<ExternalImpact, number>;
+  const impactProbabilities = validateProbabilityDistribution(probabilities, externalCategories, "externalImpact.probabilities") as Record<ExternalImpact, number>;
   return {
     model: raw.model,
     risk: { score: risk.score, confidence: confidence(risk.confidence, "risk.confidence") },
@@ -97,18 +151,23 @@ export class JevClient {
   constructor(private readonly transport: JevTransport, private readonly clock?: TelemetryClock) {}
 
   async evaluate(request: EvaluationRequest): Promise<EvaluationResponse> {
-    const timer = new TelemetryTimer(this.clock);
+    const timer = createTelemetryTimer(this.clock);
     let questionCount = 0;
+    let receivedProviderResponse = false;
+    let providerResponse: unknown;
+    let usage = unavailableUsage();
     try {
       validateInput(request);
       questionCount = QUESTION_NAMES.length;
-      const providerResponse = await this.transport.send({ state: buildState(request) as Exclude<Parameters<JevTransport["send"]>[0]["state"], null>, questions: buildQuestions() });
+      providerResponse = await this.transport.send({ state: buildState(request), questions: buildQuestions() });
+      receivedProviderResponse = true;
+      usage = safeUsage(providerResponse);
       const evaluation = validateResponse(providerResponse);
-      const usage = usageOf(isRecord(providerResponse) ? providerResponse.usage : undefined);
-      return { evaluation, providerResponse, telemetry: timer.finish("success", questionCount, usage) };
+      usage = usageOf(isRecord(providerResponse) ? providerResponse.usage : undefined);
+      return { evaluation, telemetry: timer.finish("success", questionCount, usage) };
     } catch (cause) {
       const error = translateError(cause);
-      error.telemetry = timer.finish("failure", questionCount, unavailableUsage(), error.category);
+      error.telemetry = timer.finish("failure", questionCount, receivedProviderResponse ? usage : unavailableUsage(), error.category);
       throw error;
     }
   }
