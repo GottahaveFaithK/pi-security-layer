@@ -1,4 +1,13 @@
 {
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "test": "npm run build && node --test \"dist/tests/**/*.test.js\"",
+    "test:live": "npm run build && node --test dist/live-test/live-smoke.test.js"
+  },
+  "dependencies": {
+    "@typesafe-ai/sdk": "^0.7.0"
+  },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "^1.1.0",
     "@types/node": "^26.6.6",

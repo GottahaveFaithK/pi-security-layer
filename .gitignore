@@ -6,3 +6,4 @@ venv
 .pi/phase1-*.txt
 
 node_modules
+dist
