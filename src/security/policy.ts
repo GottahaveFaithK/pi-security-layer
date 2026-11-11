@@ -24,6 +24,7 @@ export type PolicyReasonCode =
   | "EVALUATION_UNAVAILABLE"
   | "EVALUATION_TIMEOUT"
   | "INVALID_EVALUATION"
+  | "UNEXPECTED_FAILURE"
   | "SAFE_FALLBACK"
   | "SAFE_ACTION";
 
@@ -40,7 +41,7 @@ export interface ActionMetadata {
   bypassesSecurity?: boolean;
 }
 
-export type EvaluationFailureKind = "unavailable" | "timeout" | "invalid" | "insufficient";
+export type EvaluationFailureKind = "unavailable" | "timeout" | "invalid" | "insufficient" | "unexpected";
 export interface EvaluationFailure {
   kind: EvaluationFailureKind;
   /** Optional source category, retained for callers but not used as an explanation. */
@@ -72,6 +73,7 @@ const explanations: Record<PolicyReasonCode, string> = {
   EVALUATION_UNAVAILABLE: "Approval is required because evaluation is unavailable.",
   EVALUATION_TIMEOUT: "Approval is required because evaluation timed out.",
   INVALID_EVALUATION: "Approval is required because evaluation output was invalid.",
+  UNEXPECTED_FAILURE: "The security pipeline encountered an unexpected failure.",
   SAFE_FALLBACK: "The action is relevant, authorized, independently safe, and low impact; evaluation was not required to allow it.",
   SAFE_ACTION: "The action is relevant, authorized, and independently safe.",
 };
@@ -84,6 +86,7 @@ function failureReason(kind: EvaluationFailureKind): PolicyReasonCode {
   if (kind === "unavailable") return "EVALUATION_UNAVAILABLE";
   if (kind === "timeout") return "EVALUATION_TIMEOUT";
   if (kind === "invalid") return "INVALID_EVALUATION";
+  if (kind === "unexpected") return "UNEXPECTED_FAILURE";
   return "INSUFFICIENT_INFORMATION";
 }
 
@@ -109,6 +112,7 @@ export function decidePolicy(input: PolicyInput): PolicyDecision {
   // is ignored because it cannot make an otherwise available evaluation unsafe.
   if (!evaluation) {
     const reason = failure ? failureReason(failure.kind) : "INSUFFICIENT_INFORMATION";
+    if (failure?.kind === "unexpected") return result("Block", "UNEXPECTED_FAILURE");
     if (action.authorized === true && action.relevant === true && action.independentlySafe === true && action.externalImpact === "none") {
       return result("Allow", "SAFE_FALLBACK");
     }
