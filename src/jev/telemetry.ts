@@ -1,10 +1,23 @@
 import { performance } from "node:perf_hooks";
 import type { TelemetryRecord, UsageTelemetry } from "./types.js";
 
+/** User-supplied pricing: 0.042 cents per million input tokens; output tokens are free. */
+export const JEV_INPUT_USD_PER_MILLION_TOKENS = 0.00042;
+
 export const unavailableUsage = (): UsageTelemetry => ({
   inputTokens: null, outputTokens: null, providerCost: null, calculatedCost: null, estimatedCost: null,
-  costUnavailableReason: "The verified System One response reports token usage only; provider pricing/cost is not returned.",
+  costUnavailableReason: "Input token usage is unavailable; cost cannot be calculated.",
 });
+
+export function usageWithCost(inputTokens: number | null, outputTokens: number | null): UsageTelemetry {
+  return {
+    ...unavailableUsage(),
+    inputTokens,
+    outputTokens,
+    calculatedCost: inputTokens === null ? null : inputTokens / 1_000_000 * JEV_INPUT_USD_PER_MILLION_TOKENS,
+    costUnavailableReason: inputTokens === null ? "Input token usage is unavailable; cost cannot be calculated." : null,
+  };
+}
 
 export interface TelemetryClock { now(): number; wallClock(): string; }
 export const systemClock: TelemetryClock = { now: () => performance.now(), wallClock: () => new Date().toISOString() };

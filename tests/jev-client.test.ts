@@ -21,7 +21,7 @@ test("submits all questions once and returns normalized result plus telemetry", 
   const transport = new Fake(response()); const clock = new Clock(); clock.t = 150;
   const result = await new JevClient(transport, clock).evaluate(request);
   assert.equal(result.evaluation.risk.score, 3); assert.equal(result.evaluation.externalImpact.category, "thirdParty");
-  assert.equal(result.telemetry.questionCount, 7); assert.equal(result.telemetry.latencyMs, 0); assert.deepEqual(result.telemetry.usage, { inputTokens: 42, outputTokens: 12, providerCost: null, calculatedCost: null, estimatedCost: null, costUnavailableReason: result.telemetry.usage.costUnavailableReason });
+  assert.equal(result.telemetry.questionCount, 7); assert.equal(result.telemetry.latencyMs, 0); assert.deepEqual(result.telemetry.usage, { inputTokens: 42, outputTokens: 12, providerCost: null, calculatedCost: 42 / 1_000_000 * 0.00042, estimatedCost: null, costUnavailableReason: null });
   assert.equal((transport.sent as any).state.objective, request.objective); assert.equal("reasoning" in (transport.sent as any).state, false);
   assert.equal("providerResponse" in result, false);
 });
@@ -254,13 +254,15 @@ test("requires both nullable non-negative integer usage fields", async () => {
   const nullable = await new JevClient(new Fake(response({ usage: { input_tokens: null, output_tokens: 12 } }))).evaluate(request);
   assert.equal(nullable.telemetry.usage.inputTokens, null);
   assert.equal(nullable.telemetry.usage.outputTokens, 12);
+  assert.equal(nullable.telemetry.usage.calculatedCost, null);
+  assert.match(nullable.telemetry.usage.costUnavailableReason!, /Input token usage is unavailable/);
 });
 
 test("preserves valid usage when provider response validation fails", async () => {
   const bad = response({ answers: {} });
   await assert.rejects(
     () => new JevClient(new Fake(bad)).evaluate(request),
-    (error: JevEvaluationError) => error.category === "validation" && error.telemetry?.usage.inputTokens === 42 && error.telemetry.usage.outputTokens === 12,
+    (error: JevEvaluationError) => error.category === "validation" && error.telemetry?.usage.inputTokens === 42 && error.telemetry.usage.outputTokens === 12 && error.telemetry.usage.calculatedCost === 42 / 1_000_000 * 0.00042,
   );
 });
 
@@ -292,11 +294,32 @@ test("live test is disabled unless explicit opt-in is set", () => {
   assert.equal(process.env.JEV_LIVE_TEST === "true", false);
 });
 
-test("records deterministic nonzero monotonic latency and unavailable cost metadata", async () => {
+test("records deterministic nonzero monotonic latency and calculated cost metadata", async () => {
   const clock = new Clock(); clock.t = 100; clock.step = 7;
   const result = await new JevClient(new Fake(response()), clock).evaluate(request);
   assert.equal(result.telemetry.latencyMs, 7);
   assert.equal(result.telemetry.usage.providerCost, null);
-  assert.equal(result.telemetry.usage.calculatedCost, null);
+  assert.equal(result.telemetry.usage.calculatedCost, 42 / 1_000_000 * 0.00042);
   assert.equal(result.telemetry.usage.estimatedCost, null);
+  assert.equal(result.telemetry.usage.costUnavailableReason, null);
+});
+
+test("charges 0.042 cents per million input tokens and nothing for output", async () => {
+  for (const [inputTokens, outputTokens, expectedCost] of [
+    [1_000_000, 0, 0.00042],
+    [1_000_000, 9_000_000, 0.00042],
+    [1_000_000, null, 0.00042],
+    [0, 1_000_000, 0],
+  ]) {
+    const result = await new JevClient(new Fake(response({ usage: { input_tokens: inputTokens, output_tokens: outputTokens } }))).evaluate(request);
+    assert.equal(result.telemetry.usage.calculatedCost, expectedCost);
+    assert.equal(result.telemetry.usage.costUnavailableReason, null);
+  }
+});
+
+test("does not calculate a cost when no usage is received", async () => {
+  await assert.rejects(
+    () => new JevClient({ send: async () => { throw new APIConnectionError(); } }).evaluate(request),
+    (error: JevEvaluationError) => error.telemetry?.usage.calculatedCost === null && typeof error.telemetry.usage.costUnavailableReason === "string",
+  );
 });

@@ -13,7 +13,7 @@ Verified 2026-11-06 against the installed `@typesafe-ai/sdk` 0.7.0 package READM
 
 The JavaScript SDK documents `TypeSafeClient.systemOne`, `POST /v1/systemone`, the default root `https://api.typesafe.ai`, and bearer authentication from `TYPESAFE_API_KEY` (or an explicit `apiKey`). A request contains `state`, named `questions`, and an optional model. The response contains `model`, named `answers`, and `usage` with nullable `input_tokens` and `output_tokens`. Supported builders used here are `score`, `noul`, and `choice`; multiple named questions are sent in one request. The SDK documents a 10-second default per-attempt timeout and retry defaults; this adapter explicitly uses a 10-second timeout and zero retries so the operation has predictable failure behavior. SDK error classes distinguish authentication, rate limit, API, connection, and timeout failures.
 
-The SDK contract exposes no provider cost field and no verified pricing basis. The client therefore records token usage, keeps provider/calculated/estimated cost fields null, and reports an explicit unavailable reason. It does not fabricate a cost estimate.
+The SDK contract exposes no provider cost field. Using user-supplied Jev pricing of **0.042 cents ($0.00042) per 1 million input tokens**, with **free output tokens**, the client records `calculatedCost` in USD as `inputTokens / 1_000_000 * 0.00042`. This is application-calculated pricing, not a provider-reported charge. `providerCost` and `estimatedCost` remain null. If input usage is null, calculated cost remains null with an explicit unavailable reason; otherwise the reason is null. Null output usage does not prevent calculation because output is free.
 
 ## Request and questions
 
@@ -41,7 +41,7 @@ The installed SDK declaration requires `usage` with both `input_tokens` and `out
 
 Errors normalize to `invalid_input`, `configuration`, `authentication`, `timeout`, `network`, `rate_limit`, `service`, or `validation`. Failure errors carry a safe telemetry record, including invalid-input failures before any questions are submitted. Error messages omit keys, request bodies, arguments, raw provider bodies, and arbitrary details from unknown transport errors.
 
-Telemetry is returned with each success or attached to each evaluation error; it is not independently emitted and delivery is not guaranteed if callers discard it. Records include an ID, wall-clock start/completion timestamps, monotonic latency, status, question count, category on failure, nullable input/output tokens, and separate provider/calculated/estimated cost fields. Costs are null when unknown. Clock errors fall back to system clocks and do not interrupt evaluation/error handling.
+Telemetry is returned with each success or attached to each evaluation error; it is not independently emitted and delivery is not guaranteed if callers discard it. Records include an ID, wall-clock start/completion timestamps, monotonic latency, status, question count, category on failure, nullable input/output tokens, and separate provider/calculated/estimated cost fields. All costs are in USD; calculated cost uses the input-only rate above, including in failure telemetry when valid usage was received. Costs are null when unknown. Clock errors fall back to system clocks and do not interrupt evaluation/error handling.
 
 ## Commands
 

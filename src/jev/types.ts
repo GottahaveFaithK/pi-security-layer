@@ -36,10 +36,12 @@ export interface NormalizedEvaluation {
 export interface UsageTelemetry {
   inputTokens: number | null;
   outputTokens: number | null;
+  /** Cost fields are in USD. The provider does not report a cost. */
   providerCost: number | null;
+  /** Input usage at 0.042 cents per million tokens; output is free. */
   calculatedCost: number | null;
   estimatedCost: number | null;
-  costUnavailableReason: string;
+  costUnavailableReason: string | null;
 }
 
 export type TelemetryStatus = "success" | "failure";

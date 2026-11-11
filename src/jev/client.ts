@@ -1,7 +1,7 @@
 import { APIConnectionError, APIError, APITimeoutError, AuthenticationError, RateLimitError, TypeSafeError } from "@typesafe-ai/sdk";
 import { buildQuestions, buildState } from "./questions.js";
 import { JevEvaluationError } from "./errors.js";
-import { createTelemetryTimer, unavailableUsage, type TelemetryClock } from "./telemetry.js";
+import { createTelemetryTimer, unavailableUsage, usageWithCost, type TelemetryClock } from "./telemetry.js";
 import { MAX_OBSERVABLE_CALLS, QUESTION_NAMES, type EvaluationRequest, type EvaluationResponse, type ExternalImpact, type JsonValue, type NormalizedEvaluation, type UsageTelemetry } from "./types.js";
 import type { JevTransport } from "./transport.js";
 
@@ -103,7 +103,7 @@ function usageOf(raw: unknown): UsageTelemetry {
     if (typeof value === "number" && Number.isInteger(value) && value >= 0) return value;
     throw new JevEvaluationError("validation", "usage token counts must be nullable non-negative integers.");
   };
-  return { ...unavailableUsage(), inputTokens: check(raw.input_tokens), outputTokens: check(raw.output_tokens) };
+  return usageWithCost(check(raw.input_tokens), check(raw.output_tokens));
 }
 
 function validateResponse(raw: unknown): NormalizedEvaluation {
