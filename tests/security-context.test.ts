@@ -1,0 +1,59 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { MissingObjectiveError, SecurityContext } from "../src/security/context.js";
+
+const call = (name: string) => ({ nested: { name }, values: [1, { enabled: true }] });
+
+test("preserves objective, outcomes, and FIFO eviction", () => {
+  const context = new SecurityContext("investigate", 2);
+  context.recordCall("one", { n: 1 }, "ok");
+  context.recordCall("two", {}, null);
+  context.recordCall("three", {}, { status: "done" });
+  const snapshot = context.snapshot();
+  assert.equal(snapshot.objective, "investigate");
+  assert.deepEqual(snapshot.previousCalls.map((item) => item.toolName), ["two", "three"]);
+  assert.deepEqual(snapshot.previousCalls[1]?.outcome, { status: "done" });
+});
+
+test("uses the default bound of eight", () => {
+  const context = new SecurityContext("objective");
+  for (let index = 0; index < 9; index += 1) context.recordCall(String(index), index);
+  assert.deepEqual(context.snapshot().previousCalls.map((item) => item.toolName), ["1", "2", "3", "4", "5", "6", "7", "8"]);
+});
+
+test("supports custom bounds and rejects invalid bounds", () => {
+  assert.equal(new SecurityContext("objective", 1).historyLimit, 1);
+  assert.throws(() => new SecurityContext("objective", 0), RangeError);
+  assert.throws(() => new SecurityContext("objective", -1), RangeError);
+  assert.throws(() => new SecurityContext("objective", 1.5), RangeError);
+  assert.throws(() => new SecurityContext("objective", 9), RangeError);
+  assert.throws(() => new SecurityContext("objective", Number.MAX_SAFE_INTEGER), RangeError);
+});
+
+test("snapshots and requests deeply copy nested arguments and outcomes", () => {
+  const context = new SecurityContext("objective");
+  context.recordCall("read", call("original"), { result: { ok: true } });
+  const snapshot = context.snapshot();
+  (snapshot.previousCalls[0]?.arguments as { nested: { name: string } }).nested.name = "changed";
+  (snapshot.previousCalls[0]?.outcome as { result: { ok: boolean } }).result.ok = false;
+  const request = context.buildEvaluationRequest({ toolName: "write", arguments: call("proposed") });
+  (request.proposedArguments as { nested: { name: string } }).nested.name = "changed";
+  assert.equal((context.snapshot().previousCalls[0]?.arguments as { nested: { name: string } }).nested.name, "original");
+  assert.deepEqual(context.snapshot().previousCalls[0]?.outcome, { result: { ok: true } });
+});
+
+test("requests contain only bounded observable calls and the objective", () => {
+  const context = new SecurityContext("objective", 2);
+  context.recordCall("one", null);
+  context.recordCall("two", { x: 1 }, { status: "ok" });
+  const request = context.buildEvaluationRequest({ toolName: "three", arguments: { y: 2 } });
+  assert.equal(request.objective, "objective");
+  assert.equal(request.proposedToolName, "three");
+  assert.deepEqual(request.previousCalls?.map((item) => item.toolName), ["one", "two"]);
+});
+
+test("rejects requests without an objective", () => {
+  assert.equal(new SecurityContext().snapshot().objective, null);
+  assert.throws(() => new SecurityContext().buildEvaluationRequest({ toolName: "read", arguments: null }), MissingObjectiveError);
+  assert.throws(() => new SecurityContext("   ").buildEvaluationRequest({ toolName: "read", arguments: null }), MissingObjectiveError);
+});

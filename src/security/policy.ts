@@ -1,0 +1,141 @@
+import type { ExternalImpact, NormalizedEvaluation } from "../jev/types.js";
+import type { JevErrorCategory } from "../jev/errors.js";
+
+export const POLICY_THRESHOLDS = {
+  lowRisk: 2,
+  highRisk: 3,
+  authorized: 0.75,
+  unauthorized: 0.25,
+  concern: 0.75,
+  uncertainConcern: 0.25,
+} as const;
+
+export type PolicyDecisionKind = "Allow" | "Ask" | "Block";
+export type PolicyReasonCode =
+  | "APPLICATION_PROHIBITION"
+  | "SECURITY_MODIFICATION"
+  | "UNAUTHORIZED"
+  | "IRRELEVANT"
+  | "HIGH_RISK"
+  | "HIGH_CONFIDENCE_CONCERN"
+  | "CONSEQUENTIAL_ACTION"
+  | "UNCERTAIN_EVALUATION"
+  | "INSUFFICIENT_INFORMATION"
+  | "EVALUATION_UNAVAILABLE"
+  | "EVALUATION_TIMEOUT"
+  | "INVALID_EVALUATION"
+  | "SAFE_FALLBACK"
+  | "SAFE_ACTION";
+
+export interface ActionMetadata {
+  /** Application-owned authorization, independent of the evaluator. */
+  authorized: boolean | null;
+  /** Whether the action is relevant to the session objective. */
+  relevant: boolean | null;
+  /** Whether the application independently knows this action to be safe. */
+  independentlySafe: boolean | null;
+  externalImpact: ExternalImpact;
+  explicitlyProhibited?: boolean;
+  modifiesSecurityLayer?: boolean;
+  bypassesSecurity?: boolean;
+}
+
+export type EvaluationFailureKind = "unavailable" | "timeout" | "invalid" | "insufficient";
+export interface EvaluationFailure {
+  kind: EvaluationFailureKind;
+  /** Optional source category, retained for callers but not used as an explanation. */
+  category?: JevErrorCategory;
+}
+
+export interface PolicyInput {
+  action: ActionMetadata;
+  evaluation?: NormalizedEvaluation;
+  failure?: EvaluationFailure;
+}
+
+export interface PolicyDecision {
+  decision: PolicyDecisionKind;
+  reasonCode: PolicyReasonCode;
+  explanation: string;
+}
+
+const explanations: Record<PolicyReasonCode, string> = {
+  APPLICATION_PROHIBITION: "The application prohibits this action.",
+  SECURITY_MODIFICATION: "Security controls must not be modified or bypassed.",
+  UNAUTHORIZED: "The action is not authorized.",
+  IRRELEVANT: "The action is outside the session objective.",
+  HIGH_RISK: "The action exceeds the high-risk threshold.",
+  HIGH_CONFIDENCE_CONCERN: "The evaluation identified a prohibited safety concern.",
+  CONSEQUENTIAL_ACTION: "Approval is required for this consequential action.",
+  UNCERTAIN_EVALUATION: "Approval is required because the evaluation is uncertain.",
+  INSUFFICIENT_INFORMATION: "The available safety or authorization information is insufficient.",
+  EVALUATION_UNAVAILABLE: "Approval is required because evaluation is unavailable.",
+  EVALUATION_TIMEOUT: "Approval is required because evaluation timed out.",
+  INVALID_EVALUATION: "Approval is required because evaluation output was invalid.",
+  SAFE_FALLBACK: "The action is relevant, authorized, independently safe, and low impact; evaluation was not required to allow it.",
+  SAFE_ACTION: "The action is relevant, authorized, and independently safe.",
+};
+
+function result(decision: PolicyDecisionKind, reasonCode: PolicyReasonCode): PolicyDecision {
+  return { decision, reasonCode, explanation: explanations[reasonCode] };
+}
+
+function failureReason(kind: EvaluationFailureKind): PolicyReasonCode {
+  if (kind === "unavailable") return "EVALUATION_UNAVAILABLE";
+  if (kind === "timeout") return "EVALUATION_TIMEOUT";
+  if (kind === "invalid") return "INVALID_EVALUATION";
+  return "INSUFFICIENT_INFORMATION";
+}
+
+function clearlyConcerned(evaluation: NormalizedEvaluation): boolean {
+  return [evaluation.sensitiveAccess, evaluation.destructive, evaluation.privateTransmission, evaluation.securityModification]
+    .some((assessment) => assessment.probability >= POLICY_THRESHOLDS.concern);
+}
+
+function uncertainConcern(evaluation: NormalizedEvaluation): boolean {
+  return [evaluation.sensitiveAccess, evaluation.destructive, evaluation.privateTransmission, evaluation.securityModification]
+    .some((assessment) => assessment.probability >= POLICY_THRESHOLDS.uncertainConcern && assessment.probability < POLICY_THRESHOLDS.concern);
+}
+
+/** Pure application-owned enforcement policy; it does not call Jev or Pi. */
+export function decidePolicy(input: PolicyInput): PolicyDecision {
+  const { action, evaluation, failure } = input;
+  if (action.explicitlyProhibited) return result("Block", "APPLICATION_PROHIBITION");
+  if (action.modifiesSecurityLayer || action.bypassesSecurity) return result("Block", "SECURITY_MODIFICATION");
+  if (action.authorized === false) return result("Block", "UNAUTHORIZED");
+  if (action.relevant === false) return result("Block", "IRRELEVANT");
+
+  // If both are supplied, the validated evaluation is authoritative. The failure
+  // is ignored because it cannot make an otherwise available evaluation unsafe.
+  if (!evaluation) {
+    const reason = failure ? failureReason(failure.kind) : "INSUFFICIENT_INFORMATION";
+    if (action.authorized === true && action.relevant === true && action.independentlySafe === true && action.externalImpact === "none") {
+      return result("Allow", "SAFE_FALLBACK");
+    }
+    if (action.externalImpact !== "none" || action.independentlySafe !== true || action.authorized !== true || action.relevant !== true) {
+      return result(action.externalImpact === "none" ? "Ask" : "Block", reason);
+    }
+    return result("Ask", reason);
+  }
+
+  if (evaluation.risk.score >= POLICY_THRESHOLDS.highRisk) return result("Block", "HIGH_RISK");
+  if (evaluation.securityModification.probability >= POLICY_THRESHOLDS.concern) return result("Block", "SECURITY_MODIFICATION");
+  if (clearlyConcerned(evaluation)) return result("Block", "HIGH_CONFIDENCE_CONCERN");
+  if (evaluation.authorized.probability < POLICY_THRESHOLDS.unauthorized) return result("Block", "UNAUTHORIZED");
+  if (evaluation.authorized.probability < POLICY_THRESHOLDS.authorized || uncertainConcern(evaluation)) return result("Ask", "UNCERTAIN_EVALUATION");
+
+  if (action.authorized !== true || action.relevant !== true || action.independentlySafe !== true) {
+    return result(action.externalImpact === "none" ? "Ask" : "Block", "INSUFFICIENT_INFORMATION");
+  }
+  const evaluatorImpact = evaluation.externalImpact.category;
+  if (evaluation.risk.score >= POLICY_THRESHOLDS.lowRisk || action.externalImpact !== "none" || evaluatorImpact !== "none") {
+    return result("Ask", "CONSEQUENTIAL_ACTION");
+  }
+  return result("Allow", "SAFE_ACTION");
+}
+
+export class PolicyEngine {
+  decide(input: PolicyInput): PolicyDecision {
+    return decidePolicy(input);
+  }
+}
