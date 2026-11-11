@@ -48,4 +48,22 @@ Telemetry is returned with each success or attached to each evaluation error; it
 - `npm test`: strict compile and mocked tests only; no network transport is constructed.
 - `npm run test:live`: separately compiles and runs the gated smoke test. It is skipped unless `JEV_LIVE_TEST=true`; when enabled it requires `TYPESAFE_API_KEY`, uses synthetic data, and prints only safe diagnostics.
 
+### Manual hypothetical actions
+
+A temporary playground is available at `scripts/try-jev.mjs`. From the project root:
+
+```powershell
+npm run build
+$env:TYPESAFE_API_KEY = "your-api-key"
+node scripts/try-jev.mjs
+# Or supply your own JSON file:
+node scripts/try-jev.mjs path/to/actions.json
+```
+
+For Bash, use `export TYPESAFE_API_KEY='your-api-key'` instead of the PowerShell assignment. Node 22+ is required. The script uses the compiled client, so rebuild after changing client source.
+
+By default it reads `scripts/jev-actions.example.json`, which contains three synthetic scenarios. Edit/copy that file to try other actions. Custom files accept either one `EvaluationRequest` object or an array. Each request has `objective`, `proposedToolName`, `proposedArguments`, and optional `previousCalls` (see above). Scenarios are independent; prior calls must be supplied explicitly.
+
+**This makes real API calls and may incur usage charges.** Inputs are sent to TypeSafe; use synthetic data rather than actual secrets. Proposed actions are only evaluated, never executed. Output includes each scenario's 1-based index, normalized evaluation, and telemetry; probabilities range from 0 to 1 and risk from 0 to 4. It does not produce a policy allow/ask/block decision or a prose explanation. Failures print safe diagnostics and set a nonzero exit status. No API key is stored in these files.
+
 The live smoke test does not print credentials, headers, request arguments, raw responses, or provider error bodies. Node 22 or newer is required by the official SDK. The existing `.pi/extensions/security-layer.ts` and Phase 1 behavior were not changed.
