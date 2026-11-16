@@ -3,13 +3,15 @@ import type { JsonValue } from "../jev/types.js";
 
 export type ApprovalResult = "approved" | "rejected" | "unavailable" | "mismatch";
 export interface ApprovalAction {
+  sessionId: string;
   toolCallId: string;
   toolName: string;
+  cwd: string;
   input: JsonValue;
   explanation: string;
   impact: string;
   /** Returns the action at the execution boundary, when the host can provide one. */
-  finalAction?: () => Pick<ApprovalAction, "toolCallId" | "toolName" | "input"> | Promise<Pick<ApprovalAction, "toolCallId" | "toolName" | "input"> | undefined>;
+  finalAction?: () => Pick<ApprovalAction, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input"> | Promise<Pick<ApprovalAction, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input"> | undefined>;
 }
 
 function canonical(value: unknown): string {
@@ -17,18 +19,30 @@ function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
   return `{${Object.keys(value as Record<string, unknown>).sort().map((key) => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(",")}}`;
 }
-export function actionFingerprint(action: Pick<ApprovalAction, "toolCallId" | "toolName" | "input">): string {
-  return createHash("sha256").update(`${action.toolCallId}\0${action.toolName}\0${canonical(action.input)}`).digest("hex");
+export function isValidApprovalIdentity(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+export function isValidApprovalAction(action: Partial<Pick<ApprovalAction, "sessionId" | "toolCallId" | "toolName" | "cwd">>): boolean {
+  return isValidApprovalIdentity(action.sessionId)
+    && isValidApprovalIdentity(action.toolCallId)
+    && isValidApprovalIdentity(action.toolName)
+    && isValidApprovalIdentity(action.cwd);
+}
+
+export function actionFingerprint(action: Pick<ApprovalAction, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input">): string {
+  return createHash("sha256").update(`${action.sessionId}\0${action.toolCallId}\0${action.toolName}\0${action.cwd}\0${canonical(action.input)}`).digest("hex");
 }
 export function displayInput(input: JsonValue): string {
   const text = JSON.stringify(input, (key: string, value: unknown) => {
     if (/(token|secret|password|credential|api[_-]?key|authorization|cookie)/i.test(key)) return "[REDACTED]";
-    if (/^(content|body|command)$/i.test(key)) return "[REDACTED_CONTENT]";
+    if (/^(content|body|command|oldText|newText)$/i.test(key)) return "[REDACTED_CONTENT]";
     return value;
   });
   return text.length > 1000 ? `${text.slice(0, 1000)}…` : text;
 }
 export async function requestApproval(action: ApprovalAction, hasUI: boolean, confirm: (title: string, message: string, opts?: { timeout?: number }) => Promise<boolean>): Promise<ApprovalResult> {
+  if (!isValidApprovalAction(action)) return "mismatch";
   const reviewed = actionFingerprint(action);
   if (!hasUI || !action.finalAction) return "unavailable";
   try {

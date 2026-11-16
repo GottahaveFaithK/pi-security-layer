@@ -26,7 +26,7 @@ export interface AuditRecord {
 }
 
 const SENSITIVE_KEY = /(token|secret|password|credential|api[_-]?key|authorization|cookie)/i;
-const CONTENT_KEY = /^(content|body|command)$/i;
+const CONTENT_KEY = /^(content|body|command|oldText|newText)$/i;
 function redact(value: unknown, key = ""): unknown {
   if (SENSITIVE_KEY.test(key)) return "[REDACTED]";
   if (CONTENT_KEY.test(key)) return "[REDACTED_CONTENT]";

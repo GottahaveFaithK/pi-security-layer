@@ -22,7 +22,7 @@ function harness(transport: JevTransport, confirm: (title: string, message: stri
   return { records, pipeline: new SecurityPipeline({
     client: new JevClient(transport),
     audit: async (record) => { records.push(record); },
-    verifyFinalAction: (input) => ({ toolCallId: input.toolCallId, toolName: input.toolName, input: input.input }),
+    verifyFinalAction: (input) => ({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input }),
   }), confirm };
 }
 
@@ -40,19 +40,54 @@ test("Allow fails closed when final action verification changes the input", asyn
   const pipeline = new SecurityPipeline({
     client: new JevClient({ send: async () => response() }),
     audit: async (record) => { records.push(record); },
-    verifyFinalAction: (input) => ({ toolCallId: input.toolCallId, toolName: input.toolName, input: { path: "changed.txt" } }),
+    verifyFinalAction: (input) => ({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: { path: "changed.txt" } }),
   });
   const result = await pipeline.preflight(base);
   assert.equal(result.admission, "ask-rejected");
   assert.equal(records.at(-1).reasonCode, "INPUT_INTEGRITY_UNVERIFIED");
 });
 
-test("injected audit writers receive redacted arguments", async () => {
+test("missing session or working directory fails closed", async () => {
+  for (const identity of ["sessionId", "cwd"] as const) {
+    const records: any[] = [];
+    // The verifier must explicitly return every approval-bound identity field.
+    const pipeline = new SecurityPipeline({
+      client: new JevClient({ send: async () => response() }),
+      audit: async (record) => { records.push(record); },
+      verifyFinalAction: (input) => ({
+        ...(identity === "sessionId" ? {} : { sessionId: input.sessionId }),
+        ...(identity === "cwd" ? {} : { cwd: input.cwd }),
+        toolCallId: input.toolCallId, toolName: input.toolName, input: input.input,
+      } as any),
+    });
+    const checked = await pipeline.preflight(base);
+    assert.equal(checked.admission, "ask-rejected");
+    assert.equal(records.at(-1).reasonCode, "INPUT_INTEGRITY_UNVERIFIED");
+  }
+});
+
+test("initial missing or invalid identity fails closed before evaluation", async () => {
+  for (const field of ["sessionId", "cwd", "toolCallId", "toolName"] as const) {
+    let evaluated = false;
+    const h = harness({ send: async () => { evaluated = true; return response(); } });
+    const result = await h.pipeline.preflight({ ...base, [field]: "" } as any);
+    assert.equal(result.admission, "blocked");
+    assert.equal(evaluated, false);
+    assert.equal(h.records.at(-1).reasonCode, "UNEXPECTED_FAILURE");
+  }
+});
+
+test("injected audit writers redact edit payloads and other sensitive arguments", async () => {
   const h = harness({ send: async () => response() });
-  await h.pipeline.preflight({ ...base, input: { path: "sample.txt", apiKey: "secret-value", content: "private" } });
+  await h.pipeline.preflight({ ...base, toolName: "edit", input: { path: "sample.txt", edits: [{ oldText: "private old text", newText: "private replacement" }], apiKey: "secret-value", content: "private" } });
+  const auditText = JSON.stringify(h.records);
+  assert.equal(auditText.includes("private old text"), false);
+  assert.equal(auditText.includes("private replacement"), false);
   const attempted = h.records.find((record) => record.status === "attempted");
   assert.equal(attempted.arguments.apiKey, "[REDACTED]");
   assert.equal(attempted.arguments.content, "[REDACTED_CONTENT]");
+  assert.equal(attempted.arguments.edits[0].oldText, "[REDACTED_CONTENT]");
+  assert.equal(attempted.arguments.edits[0].newText, "[REDACTED_CONTENT]");
 });
 
 test("unexpected exception audit records use a sanitized reason", async () => {
@@ -141,11 +176,46 @@ test("unexpected integration exceptions fail closed", async () => {
   assert.equal(h.records.some((record) => record.status === "executed"), false);
 });
 
-test("execution correlation rejects a different session or tool", async () => {
+test("execution correlation rejects a different session but uses captured cwd when the event context changes", async () => {
+  const sessionMismatch = harness({ send: async () => response() });
+  await sessionMismatch.pipeline.preflight(base);
+  await sessionMismatch.pipeline.executionEnd({ ...base, sessionId: "other", isError: false, durationMs: 2 });
+  assert.equal(sessionMismatch.records.some((record) => record.status === "executed"), false);
+
+  const changedEventContext = harness({ send: async () => response() });
+  await changedEventContext.pipeline.preflight(base);
+  await changedEventContext.pipeline.executionEnd({ ...base, cwd: "redirected-after-execute", isError: false, durationMs: 2 });
+  const executed = changedEventContext.records.find((record) => record.status === "executed");
+  assert.equal(executed.cwd, base.cwd);
+});
+
+test("mismatched execution-end tool does not consume a valid admission", async () => {
   const h = harness({ send: async () => response() });
   await h.pipeline.preflight(base);
-  await h.pipeline.executionEnd({ ...base, sessionId: "other", isError: false, durationMs: 2 });
+
+  await h.pipeline.executionEnd({ ...base, toolName: "write", isError: false, durationMs: 2 });
   assert.equal(h.records.some((record) => record.status === "executed"), false);
+
+  await h.pipeline.executionEnd({ ...base, isError: false, durationMs: 2 });
+  assert.equal(h.records.filter((record) => record.status === "executed").length, 1);
+});
+
+test("approval identity rejects changed session, call, tool, and working directory", async () => {
+  for (const change of [
+    { sessionId: "other" }, { toolCallId: "other" }, { toolName: "write" }, { cwd: "other-directory" },
+  ]) {
+    const h = harness({ send: async () => response() });
+    const result = await h.pipeline.preflight(base);
+    assert.equal(result.admission, "allow");
+    const identity = { ...base, ...change };
+    if ("cwd" in change) {
+      await h.pipeline.executionEnd({ ...base, cwd: change.cwd, isError: false, durationMs: 2 });
+      assert.equal(h.records.some((record) => record.status === "executed"), true);
+    } else {
+      await h.pipeline.executionEnd({ ...identity, isError: false, durationMs: 2 });
+      assert.equal(h.records.some((record) => record.status === "executed"), false);
+    }
+  }
 });
 
 test("execution outcome is recorded in bounded context after the executor finishes", async () => {
@@ -153,6 +223,7 @@ test("execution outcome is recorded in bounded context after the executor finish
   const h = harness({ send: async (request) => { requests.push(request); return response(); } });
   await h.pipeline.preflight(base);
   await h.pipeline.executionEnd({ ...base, isError: true, result: { error: "fixture" }, durationMs: 2 });
+  assert.equal(h.records.at(-1).cwd, base.cwd);
   await h.pipeline.preflight({ ...base, toolCallId: "c2" });
   const previous = requests.at(-1).state.previousObservableCalls.at(-1);
   assert.equal(previous.outcome.status, "executed");

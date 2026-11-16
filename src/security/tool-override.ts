@@ -1,7 +1,7 @@
 import type { AgentToolResult, AgentToolUpdateCallback } from "@earendil-works/pi-agent-core";
 import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { JsonValue } from "../jev/types.js";
-import { actionFingerprint } from "./approval.js";
+import { actionFingerprint, isValidApprovalAction } from "./approval.js";
 import { extractObjective, SecurityPipeline, type PipelineInput } from "./pipeline.js";
 
 function snapshot(value: unknown): JsonValue {
@@ -30,23 +30,41 @@ export function createSecurityWrappedTool<TDetails = unknown, TState = unknown>(
   return {
     ...original,
     async execute(toolCallId: string, params: any, signal: AbortSignal | undefined, onUpdate: AgentToolUpdateCallback<TDetails> | undefined, ctx: ExtensionToolContext): Promise<AgentToolResult<TDetails>> {
-      const reviewedInput = snapshot(params);
-      freeze(reviewedInput);
-      const base: PipelineInput = {
-        sessionId: ctx.sessionManager.getSessionId(),
-        toolCallId,
-        toolName: original.name,
-        input: reviewedInput,
-        cwd: ctx.cwd,
-        objective: extractObjective(ctx.sessionManager.getBranch()),
-        hasUI: ctx.hasUI,
-        confirm: (title, message, opts) => ctx.ui.confirm(title, message, opts),
-      };
-      const fingerprint = actionFingerprint({ toolCallId, toolName: original.name, input: reviewedInput });
+      let base: PipelineInput;
+      let reviewedInput: JsonValue = null;
+      try {
+        reviewedInput = snapshot(params);
+        freeze(reviewedInput);
+        base = {
+          sessionId: ctx.sessionManager.getSessionId(),
+          toolCallId,
+          toolName: original.name,
+          input: reviewedInput,
+          cwd: ctx.cwd,
+          objective: extractObjective(ctx.sessionManager.getBranch()),
+          hasUI: ctx.hasUI,
+          confirm: (title, message, opts) => ctx.ui.confirm(title, message, opts),
+          getCurrentSessionId: () => ctx.sessionManager.getSessionId(),
+        };
+        if (!isValidApprovalAction(base)) throw new Error("invalid execution identity");
+      } catch {
+        base = {
+          sessionId: "[unavailable]", toolCallId: typeof toolCallId === "string" && toolCallId.trim() ? toolCallId : "[unavailable]",
+          toolName: original.name || "[unavailable]", input: reviewedInput, cwd: "[unavailable]",
+          objective: null, hasUI: false, confirm: async () => false,
+        };
+        await options.pipeline.recordUnexpected(base, "Unexpected security-layer exception.");
+        return {
+          content: [{ type: "text", text: `Security layer blocked ${original.name}: unexpected security-layer failure.` }],
+          details: { securityBlocked: true, reasonCode: "UNEXPECTED_EXCEPTION" } as TDetails,
+          isError: true,
+        };
+      }
+      const fingerprint = actionFingerprint({ sessionId: base.sessionId, toolCallId, toolName: original.name, cwd: base.cwd, input: reviewedInput });
       let result;
       try {
         result = await options.pipeline.preflight(base);
-      } catch (error) {
+      } catch {
         await options.pipeline.recordUnexpected(base, "Unexpected security-layer exception.");
         return {
           content: [{ type: "text", text: `Security layer blocked ${original.name}: unexpected security-layer failure.` }],
@@ -62,7 +80,22 @@ export function createSecurityWrappedTool<TDetails = unknown, TState = unknown>(
           isError: true,
         };
       }
-      return original.execute(toolCallId, reviewedInput, signal, onUpdate, ctx);
+      // Revalidate once more after approval/audit awaits and immediately before
+      // delegation. This closes the window in which the host session could
+      // change after the approval check but before the original executor runs.
+      if (options.pipeline.verifyFinalAction && !(await options.pipeline.verifyFinalAction(base))) {
+        await options.pipeline.recordFinalActionMismatch(base);
+        return {
+          content: [{ type: "text", text: `Security layer blocked ${original.name}: the final tool-call identity changed before execution.` }],
+          details: { securityBlocked: true, reasonCode: "INPUT_INTEGRITY_UNVERIFIED" } as TDetails,
+          isError: true,
+        };
+      }
+      // Pi executors derive filesystem and shell behavior from ctx.cwd. Pass a
+      // call-local context so mutations to the live context while approval is
+      // pending cannot redirect the admitted action.
+      const executionContext = { ...ctx, cwd: base.cwd };
+      return original.execute(toolCallId, reviewedInput, signal, onUpdate, executionContext);
     },
   };
 }

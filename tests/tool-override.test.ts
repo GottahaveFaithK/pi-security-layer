@@ -17,15 +17,16 @@ function context(confirm: (title: string, message: string, opts?: { timeout?: nu
   } as any;
 }
 
-function originalTool(executed: unknown[], ids: string[]) {
+function originalTool(executed: unknown[], ids: string[], name = "read", contexts: unknown[] = []) {
   return {
-    name: "read",
+    name,
     label: "read",
     description: "fixture",
     parameters: {},
-    execute: async (toolCallId: string, params: unknown) => {
+    execute: async (toolCallId: string, params: unknown, _signal: unknown, _onUpdate: unknown, executionContext: unknown) => {
       ids.push(toolCallId);
       executed.push(params);
+      contexts.push(executionContext);
       return { content: [{ type: "text", text: "ok" }] };
     },
   } as any;
@@ -38,7 +39,7 @@ test("override evaluates and executes the final parameters after a tool_call rep
   const pipeline = {
     preflight: async (input: any) => {
       reviewed.push(input);
-      const fingerprint = actionFingerprint({ toolCallId: input.toolCallId, toolName: input.toolName, input: input.input });
+      const fingerprint = actionFingerprint({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input });
       return { admission: "allow", actionFingerprint: fingerprint, finalActionVerified: true, decision: { explanation: "safe", reasonCode: "SAFE" } };
     },
   } as any;
@@ -75,7 +76,10 @@ function realPipeline(confirm: (title: string, message: string, opts?: { timeout
     client: new JevClient({ send: async () => jevResponse(riskScore) }),
     audit: async () => undefined,
     approvalSupported: true,
-    verifyFinalAction: finalAction ?? ((input) => ({ toolCallId: input.toolCallId, toolName: input.toolName, input: input.input })),
+    metadata: (input) => input.toolName === "read"
+        ? { authorized: true, relevant: true, independentlySafe: true, externalImpact: "none" }
+        : { authorized: true, relevant: true, independentlySafe: false, externalImpact: "none" },
+    verifyFinalAction: finalAction ?? ((input) => ({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input })),
   });
 }
 
@@ -114,7 +118,7 @@ test("real pipeline Ask rejection, cancellation, timeout, and no UI execute zero
 
 test("evaluator failure fails closed before the wrapped executor", async () => {
   const cases = [
-    [new SecurityPipeline({ client: new JevClient({ send: async () => { throw new Error("service unavailable"); } }), audit: async () => undefined, approvalSupported: true, verifyFinalAction: (input) => ({ toolCallId: input.toolCallId, toolName: input.toolName, input: input.input }) }), { path: "sample.txt" }, false],
+    [new SecurityPipeline({ client: new JevClient({ send: async () => { throw new Error("service unavailable"); } }), audit: async () => undefined, approvalSupported: true, verifyFinalAction: (input) => ({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input }) }), { path: "sample.txt" }, false],
   ] as const;
   for (const [pipeline, input, hasUI = true] of cases) {
     let executions = 0;
@@ -152,6 +156,91 @@ test("override does not invoke the original executor for rejection", async () =>
   const result = await wrapped.execute("call-rejected", { path: "x.txt" }, undefined, undefined, context());
   assert.equal(executions, 0);
   assert.equal(result.isError, true);
+});
+
+test("write and edit execute once with exact reviewed arguments", async () => {
+  const fixtures = [
+    ["write", { path: "sample.txt", content: "new" }],
+    ["edit", { path: "sample.txt", edits: [{ oldText: "old", newText: "new" }] }],
+  ] as const;
+  for (const [name, input] of fixtures) {
+    const executed: unknown[] = [];
+    const original = originalTool(executed, [], name);
+    const wrapped = createSecurityWrappedTool(original, { pipeline: realPipeline(async () => true, true, undefined, 2) });
+    const result = await wrapped.execute(`call-${name}`, input, undefined, undefined, context());
+    assert.equal(executed.length, 1, `${name}: ${JSON.stringify(result)}`);
+    assert.deepEqual(executed[0], input);
+  }
+});
+
+test("approval snapshot prevents later parameter and cwd mutation", async () => {
+  const executed: unknown[] = [];
+  const contexts: any[] = [];
+  const params = { path: "original.txt", content: "original" };
+  const liveContext = context(async () => {
+    liveContext.cwd = "redirected";
+    params.content = "changed";
+    return true;
+  });
+  const original = originalTool(executed, [], "write", contexts);
+  const wrapped = createSecurityWrappedTool(original, { pipeline: realPipeline(liveContext.ui.confirm, true, undefined, 2) });
+  await wrapped.execute("call-snapshot", params, undefined, undefined, liveContext);
+  params.content = "changed";
+  assert.deepEqual(executed[0], { path: "original.txt", content: "original" }, "approval should execute the immutable snapshot");
+  assert.equal(contexts[0].cwd, ".");
+  assert.equal(liveContext.cwd, "redirected");
+});
+
+test("session mutation while approval is pending invalidates the approval", async () => {
+  let executions = 0;
+  let sessionId = "session-override";
+  const liveContext = context(async () => {
+    sessionId = "changed-session";
+    return true;
+  });
+  liveContext.sessionManager.getSessionId = () => sessionId;
+  const finalAction = (input: any) => ({
+    sessionId: input.getCurrentSessionId?.() ?? input.sessionId,
+    toolCallId: input.toolCallId,
+    toolName: input.toolName,
+    cwd: input.cwd,
+    input: input.input,
+  });
+  const original = { ...originalTool([], []), name: "write", execute: async () => { executions++; return { content: [] }; } } as any;
+  const wrapped = createSecurityWrappedTool(original, { pipeline: realPipeline(liveContext.ui.confirm, true, finalAction, 2) });
+  const result = await wrapped.execute("call-session-change", { path: "sample.txt", content: "new" }, undefined, undefined, liveContext);
+  assert.equal(result.isError, true);
+  assert.equal(executions, 0);
+});
+
+test("missing session or cwd in final approval identity fails closed", async () => {
+  for (const missing of ["sessionId", "cwd"] as const) {
+    let executions = 0;
+    const original = originalTool([], [], "write");
+    original.execute = async () => { executions++; return { content: [] }; };
+    const wrapped = createSecurityWrappedTool(original, { pipeline: realPipeline(async () => true, true, (input) => ({
+      ...(missing === "sessionId" ? {} : { sessionId: input.sessionId }),
+      ...(missing === "cwd" ? {} : { cwd: input.cwd }),
+      toolCallId: input.toolCallId, toolName: input.toolName, input: input.input,
+    }), 2) });
+    const result = await wrapped.execute(`call-missing-${missing}`, { path: "sample.txt", content: "new" }, undefined, undefined, context());
+    assert.equal(result.isError, true);
+    assert.equal(executions, 0);
+  }
+});
+
+test("override setup exceptions use the protected unexpected-failure path", async () => {
+  let recorded = 0;
+  const brokenContext = context();
+  brokenContext.sessionManager.getSessionId = () => { throw new Error("session accessor failed"); };
+  const pipeline = {
+    preflight: async () => { throw new Error("should not reach preflight"); },
+    recordUnexpected: async () => { recorded++; },
+  } as any;
+  const wrapped = createSecurityWrappedTool(originalTool([], []), { pipeline });
+  const result = await wrapped.execute("call-setup-error", { path: "x.txt" }, undefined, undefined, brokenContext);
+  assert.equal(result.isError, true);
+  assert.equal(recorded, 1);
 });
 
 test("override unexpected exceptions use a sanitized audit reason", async () => {

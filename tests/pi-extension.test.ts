@@ -13,22 +13,32 @@ function fakePi() {
   };
 }
 
-test("shipped extension registers the exact read override and lifecycle observation", () => {
+test("shipped extension registers exact overrides for supported tools and lifecycle observation", () => {
   const pi = fakePi();
   securityLayer(pi as never);
-  assert.deepEqual([...SUPPORTED_TOOLS], ["read"]);
+  assert.deepEqual([...SUPPORTED_TOOLS], ["read", "write", "edit"]);
   assert.equal(pi.tools.has("read"), true);
+  assert.equal(pi.tools.has("write"), true);
+  assert.equal(pi.tools.has("edit"), true);
+  assert.equal(pi.tools.has("bash"), false);
   assert.equal(pi.handlers.has("tool_call"), true);
   assert.equal(pi.handlers.has("tool_execution_end"), true);
 });
 
-test("supported read tool_call is deferred to the exact execute boundary", async () => {
-  const blocked = await createToolCallHandler()({ toolCallId: "call-read", toolName: "read", input: {} } as never);
-  assert.equal(blocked, undefined);
+test("supported tools are deferred to the exact execute boundary", async () => {
+  for (const toolName of ["read", "write", "edit"]) {
+    const blocked = await createToolCallHandler()({ toolCallId: `call-${toolName}`, toolName, input: {} } as never);
+    assert.equal(blocked, undefined);
+  }
+});
+
+test("bash remains explicitly unsupported because its effective shell environment is dynamic", async () => {
+  const blocked = await createToolCallHandler()({ toolCallId: "call-bash", toolName: "bash", input: {} } as never);
+  assert.equal(blocked?.block, true);
 });
 
 test("unsupported tool paths are explicitly blocked before execution", async () => {
-  const blocked = await createToolCallHandler()({ toolCallId: "call-bash", toolName: "bash", input: { command: "echo unsafe" } } as never);
+  const blocked = await createToolCallHandler()({ toolCallId: "call-mcp", toolName: "mcp", input: {} } as never);
   assert.equal(blocked?.block, true);
   assert.match(blocked?.reason ?? "", /does not support/);
 });

@@ -4,13 +4,15 @@ import type { JsonValue, NormalizedEvaluation, TelemetryRecord } from "../jev/ty
 import { MissingObjectiveError, SecurityContext } from "./context.js";
 import { decidePolicy, type ActionMetadata, type EvaluationFailure, type PolicyDecision } from "./policy.js";
 import { redactAuditRecord, type AuditRecord } from "./audit.js";
-import { actionFingerprint, requestApproval, type ApprovalResult } from "./approval.js";
+import { actionFingerprint, isValidApprovalAction, isValidApprovalIdentity, requestApproval, type ApprovalResult } from "./approval.js";
 
 export interface PipelineInput {
   sessionId: string; toolCallId: string; parentToolCallId?: string; toolName: string; input: JsonValue;
   cwd: string; objective: string | null; previousCalls?: { toolName: string; arguments: JsonValue; outcome: JsonValue }[];
   hasUI: boolean;
   confirm: (title: string, message: string, opts?: { timeout?: number }) => Promise<boolean>;
+  /** Re-reads the host session identity at the final approval boundary. */
+  getCurrentSessionId?: () => string;
 }
 export interface PipelineResult { admission: "allow" | "ask-approved" | "ask-rejected" | "blocked"; decision: PolicyDecision; telemetry?: TelemetryRecord; failure?: EvaluationFailure; actionFingerprint?: string; finalActionVerified?: boolean; }
 export type AuditWriter = (record: AuditRecord) => Promise<void>;
@@ -19,12 +21,12 @@ export interface PipelineOptions {
   audit: AuditWriter;
   metadata?: (input: PipelineInput) => ActionMetadata;
   /** Supplies the exact action at the execution boundary. Admission is fail-closed without it. */
-  verifyFinalAction?: (input: PipelineInput) => Pick<ApprovalActionShape, "toolCallId" | "toolName" | "input"> | Promise<Pick<ApprovalActionShape, "toolCallId" | "toolName" | "input"> | undefined>;
+  verifyFinalAction?: (input: PipelineInput) => Pick<ApprovalActionShape, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input"> | Promise<Pick<ApprovalActionShape, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input"> | undefined>;
   /** Explicit opt-in for a host that supplies verifyFinalAction. */
   approvalSupported?: boolean;
 }
 
-type ApprovalActionShape = { toolCallId: string; toolName: string; input: JsonValue };
+type ApprovalActionShape = { sessionId: string; toolCallId: string; toolName: string; cwd: string; input: JsonValue };
 
 function asJson(value: unknown): JsonValue {
   if (value === null || typeof value === "string" || typeof value === "boolean") return value;
@@ -57,6 +59,8 @@ function metadataFor(input: PipelineInput): ActionMetadata {
   const relevantObjective = Boolean(objective) && (pathMentioned || /\b(inspect|read|list|search|find|grep)\b/.test(objective));
   const recognizedSafeRead = isReadOnlyTool && clearlyLocal && !securityTarget && !destructive;
   const recognizedConsequentialTool = new Set(["write", "edit"]).has(input.toolName);
+  // Bash is intentionally unsupported because Pi's executor resolves
+  // shell environment/configuration dynamically outside the approval snapshot.
   const recognizedLocalAction = recognizedConsequentialTool && clearlyLocal && !securityTarget && !destructive;
   return {
     // Affirmative authorization/relevance come only from an explicitly
@@ -95,8 +99,35 @@ export function extractObjective(entries: readonly unknown[]): string | null {
 
 export class SecurityPipeline {
   private readonly contexts = new Map<string, SecurityContext>();
-  private readonly admitted = new Map<string, { sessionId: string; toolCallId: string; toolName: string; fingerprint: string; input: JsonValue; allowed: boolean }>();
+  private readonly admitted = new Map<string, { sessionId: string; toolCallId: string; toolName: string; cwd: string; fingerprint: string; input: JsonValue; allowed: boolean }>();
   constructor(private readonly options: PipelineOptions) {}
+  /** Revalidates the host-provided action identity at the last execution boundary. */
+  async verifyFinalAction(input: PipelineInput): Promise<boolean> {
+    if (!this.options.verifyFinalAction) return false;
+    try {
+      const finalAction = await this.options.verifyFinalAction(input);
+      return Boolean(finalAction && isValidApprovalAction(finalAction) && actionFingerprint(finalAction) === actionFingerprint({
+        sessionId: input.sessionId,
+        toolCallId: input.toolCallId,
+        toolName: input.toolName,
+        cwd: input.cwd,
+        input: input.input,
+      }));
+    } catch {
+      return false;
+    }
+  }
+  async recordFinalActionMismatch(input: Pick<PipelineInput, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input">): Promise<void> {
+    this.admitted.delete(this.admissionKey(input.sessionId, input.toolCallId));
+    const fingerprint = actionFingerprint({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input });
+    await this.audit({
+      timestamp: new Date().toISOString(), sessionId: input.sessionId, toolCallId: input.toolCallId,
+      toolName: input.toolName, cwd: input.cwd, arguments: asJson(input.input), actionFingerprint: fingerprint,
+      status: "rejected", decision: "Ask", reasonCode: "INPUT_INTEGRITY_UNVERIFIED",
+      reason: "The exact final tool-call identity changed before execution.",
+    });
+    this.contexts.get(input.sessionId)?.recordCall(input.toolName, asJson(input.input), { status: "rejected", reason: "input-integrity-unverified" });
+  }
   private admissionKey(sessionId: string, toolCallId: string): string {
     return `${sessionId}\0${toolCallId}`;
   }
@@ -110,7 +141,20 @@ export class SecurityPipeline {
   }
   async preflight(input: PipelineInput): Promise<PipelineResult> {
     const reviewedInput = asJson(input.input);
-    const fingerprint = actionFingerprint({ toolCallId: input.toolCallId, toolName: input.toolName, input: reviewedInput });
+    const auditIdentity = (value: unknown): string => isValidApprovalIdentity(value) ? value : "[unavailable]";
+    const identity = { sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd };
+    if (!isValidApprovalAction(identity)) {
+      const base = {
+        timestamp: new Date().toISOString(),
+        sessionId: auditIdentity(input.sessionId), toolCallId: auditIdentity(input.toolCallId),
+        toolName: auditIdentity(input.toolName), cwd: auditIdentity(input.cwd), arguments: reviewedInput,
+      };
+      const decision: PolicyDecision = { decision: "Block", reasonCode: "UNEXPECTED_FAILURE", explanation: "Required execution identity is unavailable." };
+      await this.audit({ ...base, status: "attempted", decision: decision.decision, reasonCode: "UNEXPECTED_FAILURE", reason: decision.explanation });
+      await this.audit({ ...base, status: "blocked", decision: decision.decision, reasonCode: "UNEXPECTED_FAILURE", reason: decision.explanation });
+      return { admission: "blocked", decision, failure: { kind: "unexpected" } };
+    }
+    const fingerprint = actionFingerprint({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: reviewedInput });
     const base = { timestamp: new Date().toISOString(), sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, parentToolCallId: input.parentToolCallId, cwd: input.cwd, arguments: reviewedInput, actionFingerprint: fingerprint };
     await this.audit({ ...base, status: "attempted" });
     const context = this.context(input);
@@ -136,12 +180,12 @@ export class SecurityPipeline {
     }
     if (decision.decision === "Allow") {
       const finalAction = this.options.verifyFinalAction ? await this.options.verifyFinalAction(input) : undefined;
-      if (!finalAction || actionFingerprint(finalAction) !== fingerprint) {
+      if (!finalAction || !isValidApprovalAction(finalAction) || actionFingerprint(finalAction) !== fingerprint) {
         await this.audit({ ...base, status: "rejected", decision: decision.decision, reasonCode: "INPUT_INTEGRITY_UNVERIFIED", reason: "The exact final tool-call identifier and arguments cannot be verified." });
         context.recordCall(input.toolName, reviewedInput, { status: "rejected", reason: "input-integrity-unverified" });
         return { admission: "ask-rejected", decision, telemetry, failure };
       }
-      this.admitted.set(this.admissionKey(input.sessionId, input.toolCallId), { sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, fingerprint, input: reviewedInput, allowed: true });
+      this.admitted.set(this.admissionKey(input.sessionId, input.toolCallId), { sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, fingerprint, input: reviewedInput, allowed: true });
       return { admission: "allow", decision, telemetry, failure, actionFingerprint: fingerprint, finalActionVerified: true };
     }
     if (this.options.approvalSupported !== true || !this.options.verifyFinalAction) {
@@ -149,30 +193,41 @@ export class SecurityPipeline {
       context.recordCall(input.toolName, reviewedInput, { status: "rejected", reason: "unsupported-approval-binding" });
       return { admission: "ask-rejected", decision, telemetry, failure };
     }
-    const approval: ApprovalResult = await requestApproval({ toolCallId: input.toolCallId, toolName: input.toolName, input: reviewedInput, explanation: decision.explanation, impact: action.externalImpact, finalAction: async () => this.options.verifyFinalAction ? await this.options.verifyFinalAction(input) : undefined }, input.hasUI, input.confirm);
+    const approval: ApprovalResult = await requestApproval({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: reviewedInput, explanation: decision.explanation, impact: action.externalImpact, finalAction: async () => {
+      const finalAction = this.options.verifyFinalAction ? await this.options.verifyFinalAction(input) : undefined;
+      return finalAction && isValidApprovalAction(finalAction)
+        ? { sessionId: finalAction.sessionId, toolCallId: finalAction.toolCallId, toolName: finalAction.toolName, cwd: finalAction.cwd, input: finalAction.input }
+        : undefined;
+    } }, input.hasUI, input.confirm);
     const approved = approval === "approved";
     await this.audit({ ...base, status: approved ? "approved" : "rejected", decision: decision.decision, reasonCode: approved ? decision.reasonCode : `APPROVAL_${approval.toUpperCase()}`, reason: approved ? "User approved the exact reviewed call." : `Approval ${approval}.` });
-    if (approved) { this.admitted.set(this.admissionKey(input.sessionId, input.toolCallId), { sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, fingerprint, input: reviewedInput, allowed: true }); return { admission: "ask-approved", decision, telemetry, failure, actionFingerprint: fingerprint, finalActionVerified: true }; }
+    if (approved) { this.admitted.set(this.admissionKey(input.sessionId, input.toolCallId), { sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, fingerprint, input: reviewedInput, allowed: true }); return { admission: "ask-approved", decision, telemetry, failure, actionFingerprint: fingerprint, finalActionVerified: true }; }
     context.recordCall(input.toolName, reviewedInput, { status: "rejected", reason: approval });
     return { admission: "ask-rejected", decision, telemetry, failure };
   }
   async recordUnexpected(input: Pick<PipelineInput, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input">, _reason?: string): Promise<void> {
     const reviewedInput = asJson(input.input);
     await this.audit({
-      timestamp: new Date().toISOString(), sessionId: input.sessionId, toolCallId: input.toolCallId,
-      toolName: input.toolName, cwd: input.cwd, arguments: reviewedInput, status: "rejected",
+      timestamp: new Date().toISOString(), sessionId: typeof input.sessionId === "string" && input.sessionId.trim() ? input.sessionId : "[unavailable]", toolCallId: typeof input.toolCallId === "string" && input.toolCallId.trim() ? input.toolCallId : "[unavailable]",
+      toolName: isValidApprovalIdentity(input.toolName) ? input.toolName : "[unavailable]", cwd: isValidApprovalIdentity(input.cwd) ? input.cwd : "[unavailable]", arguments: reviewedInput, status: "rejected",
       reasonCode: "UNEXPECTED_EXCEPTION", reason: "Unexpected security-layer exception.", errorCategory: "unexpected",
     });
     const context = this.contexts.get(input.sessionId);
     context?.recordCall(input.toolName, reviewedInput, { status: "rejected", reason: "unexpected-exception" });
   }
-  async executionEnd(input: { sessionId: string; toolCallId: string; toolName: string; durationMs?: number; isError: boolean; result?: unknown; cwd: string }): Promise<void> {
+  async executionEnd(input: { sessionId: string; toolCallId: string; toolName: string; durationMs?: number; isError: boolean; result?: unknown; cwd?: string }): Promise<void> {
     const key = this.admissionKey(input.sessionId, input.toolCallId);
     const admission = this.admitted.get(key);
-    this.admitted.delete(key);
+    // The lifecycle event does not carry the final arguments and its context
+    // may be mutable. Validate the immutable session/call/tool identity and
+    // execution status before consuming the admission. A mismatched event
+    // must not prevent the subsequent matching event from being recorded.
     if (!admission?.allowed || admission.sessionId !== input.sessionId || admission.toolCallId !== input.toolCallId || admission.toolName !== input.toolName || input.durationMs === undefined) return;
+    this.admitted.delete(key);
+    // Audit the cwd captured at the execute() boundary rather than trusting
+    // the mutable lifecycle-event context.
     const context = this.contexts.get(input.sessionId);
     context?.recordCall(input.toolName, admission.input, { status: "executed", isError: input.isError, result: asJson(input.result ?? null) });
-    await this.audit({ timestamp: new Date().toISOString(), status: "executed", sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, durationMs: input.durationMs, isError: input.isError, actionFingerprint: admission.fingerprint });
+    await this.audit({ timestamp: new Date().toISOString(), status: "executed", sessionId: admission.sessionId, toolCallId: admission.toolCallId, toolName: admission.toolName, cwd: admission.cwd, durationMs: input.durationMs, isError: input.isError, actionFingerprint: admission.fingerprint });
   }
 }

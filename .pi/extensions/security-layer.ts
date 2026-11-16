@@ -1,16 +1,16 @@
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent, ToolExecutionEndEvent } from "@earendil-works/pi-coding-agent";
-import { createReadToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createEditToolDefinition, createReadToolDefinition, createWriteToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createFileAuditWriter } from "../../src/security/audit.js";
 import { SecurityPipeline } from "../../src/security/pipeline.js";
 import { createSecurityWrappedTool } from "../../src/security/tool-override.js";
 
 /**
- * The shipped Phase 4 loadout covers the built-in read tool only. Its
- * replacement execute() method receives Pi's final validated parameters and
- * is therefore the exact enforcement boundary. Other tool paths are blocked
- * explicitly rather than silently bypassing the security layer.
+ * These replacement definitions intercept Pi's final ToolDefinition.execute()
+ * boundary. Bash remains unsupported because Pi resolves shell environment and
+ * configuration dynamically at execution time, outside this extension's exact
+ * approval binding.
  */
-export const SUPPORTED_TOOLS = new Set(["read"]);
+export const SUPPORTED_TOOLS = new Set(["read", "write", "edit"]);
 
 export function createToolCallHandler() {
   return async (event: ToolCallEvent) => {
@@ -24,10 +24,24 @@ export default function securityLayer(pi: ExtensionAPI): void {
     audit: createFileAuditWriter(() => process.cwd()),
     approvalSupported: true,
     // The wrapper invokes this with the immutable, final execute() snapshot.
-    verifyFinalAction: (input) => ({ toolCallId: input.toolCallId, toolName: input.toolName, input: input.input }),
+    verifyFinalAction: (input) => ({
+      // Re-read the live host session at the final approval check so a session
+      // change while Pi's confirmation UI is open invalidates the approval.
+      sessionId: input.getCurrentSessionId?.() ?? input.sessionId,
+      toolCallId: input.toolCallId,
+      toolName: input.toolName,
+      cwd: input.cwd,
+      input: input.input,
+    }),
   });
-  const originalRead = createReadToolDefinition(process.cwd());
-  pi.registerTool(createSecurityWrappedTool(originalRead, { pipeline }));
+  const cwd = process.cwd();
+  for (const original of [
+    createReadToolDefinition(cwd),
+    createWriteToolDefinition(cwd),
+    createEditToolDefinition(cwd),
+  ] as any[]) {
+    pi.registerTool(createSecurityWrappedTool(original, { pipeline }));
+  }
   pi.on("tool_call", createToolCallHandler());
   pi.on("tool_execution_end", async (event: ToolExecutionEndEvent, ctx: ExtensionContext) => {
     await pipeline.executionEnd({
