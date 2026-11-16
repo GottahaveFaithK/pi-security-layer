@@ -3,14 +3,12 @@ import { createEditToolDefinition, createReadToolDefinition, createWriteToolDefi
 import { createFileAuditWriter } from "../../src/security/audit.js";
 import { SecurityPipeline } from "../../src/security/pipeline.js";
 import { createSecurityWrappedTool } from "../../src/security/tool-override.js";
+import { createControlledBashTool } from "../../src/security/bash-tool.js";
 
-/**
- * These replacement definitions intercept Pi's final ToolDefinition.execute()
- * boundary. Bash remains unsupported because Pi resolves shell environment and
- * configuration dynamically at execution time, outside this extension's exact
- * approval binding.
- */
-export const SUPPORTED_TOOLS = new Set(["read", "write", "edit"]);
+/** Replacement definitions intercept Pi's final ToolDefinition.execute() boundary.
+ * Bash is executed by the extension-owned descriptor executor, never Pi's
+ * default Bash implementation. */
+export const SUPPORTED_TOOLS = new Set(["read", "write", "edit", "bash"]);
 
 export function createToolCallHandler() {
   return async (event: ToolCallEvent) => {
@@ -42,6 +40,7 @@ export default function securityLayer(pi: ExtensionAPI): void {
   ] as any[]) {
     pi.registerTool(createSecurityWrappedTool(original, { pipeline }));
   }
+  pi.registerTool(createControlledBashTool(cwd, pipeline, createFileAuditWriter(() => process.cwd())) as any);
   pi.on("tool_call", createToolCallHandler());
   pi.on("tool_execution_end", async (event: ToolExecutionEndEvent, ctx: ExtensionContext) => {
     await pipeline.executionEnd({

@@ -11,6 +11,10 @@ export interface ApprovalAction {
   explanation: string;
   impact: string;
   /** Returns the action at the execution boundary, when the host can provide one. */
+  /** Binds approval to the complete execution descriptor, when applicable. */
+  bindingFingerprint?: string;
+  /** Complete redacted action display supplied by the owning executor. */
+  displayMessage?: string;
   finalAction?: () => Pick<ApprovalAction, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input"> | Promise<Pick<ApprovalAction, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input"> | undefined>;
 }
 
@@ -30,8 +34,8 @@ export function isValidApprovalAction(action: Partial<Pick<ApprovalAction, "sess
     && isValidApprovalIdentity(action.cwd);
 }
 
-export function actionFingerprint(action: Pick<ApprovalAction, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input">): string {
-  return createHash("sha256").update(`${action.sessionId}\0${action.toolCallId}\0${action.toolName}\0${action.cwd}\0${canonical(action.input)}`).digest("hex");
+export function actionFingerprint(action: Pick<ApprovalAction, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input"> & { bindingFingerprint?: string }): string {
+  return createHash("sha256").update(`${action.sessionId}\0${action.toolCallId}\0${action.toolName}\0${action.cwd}\0${canonical(action.input)}\0${action.bindingFingerprint ?? ""}`).digest("hex");
 }
 export function displayInput(input: JsonValue): string {
   const text = JSON.stringify(input, (key: string, value: unknown) => {
@@ -46,10 +50,11 @@ export async function requestApproval(action: ApprovalAction, hasUI: boolean, co
   const reviewed = actionFingerprint(action);
   if (!hasUI || !action.finalAction) return "unavailable";
   try {
-    const accepted = await confirm(`Approve ${action.toolName}?`, `Tool: ${action.toolName}\nCall: ${action.toolCallId}\nArguments: ${displayInput(action.input)}\nImpact: ${action.impact}\nConsequence: ${action.explanation}\n\nApprove this exact call?`, { timeout: 30_000 });
+    const message = action.displayMessage ?? `Tool: ${action.toolName}\nCall: ${action.toolCallId}\nArguments: ${displayInput(action.input)}\nImpact: ${action.impact}\nConsequence: ${action.explanation}`;
+    const accepted = await confirm(`Approve ${action.toolName}?`, `${message}\n\nApprove this exact call?`, { timeout: 30_000 });
     if (accepted !== true) return "rejected";
     const finalAction = await action.finalAction();
-    if (!finalAction || actionFingerprint(finalAction) !== reviewed) return "mismatch";
+    if (!finalAction || actionFingerprint({ ...finalAction, bindingFingerprint: action.bindingFingerprint }) !== reviewed) return "mismatch";
     return "approved";
   } catch {
     return "rejected";

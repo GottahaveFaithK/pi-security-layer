@@ -13,11 +13,15 @@ export interface PipelineInput {
   confirm: (title: string, message: string, opts?: { timeout?: number }) => Promise<boolean>;
   /** Re-reads the host session identity at the final approval boundary. */
   getCurrentSessionId?: () => string;
+  /** Complete descriptor identity for controlled process actions. */
+  descriptorFingerprint?: string;
+  approvalDisplay?: string;
 }
 export interface PipelineResult { admission: "allow" | "ask-approved" | "ask-rejected" | "blocked"; decision: PolicyDecision; telemetry?: TelemetryRecord; failure?: EvaluationFailure; actionFingerprint?: string; finalActionVerified?: boolean; }
 export type AuditWriter = (record: AuditRecord) => Promise<void>;
 export interface PipelineOptions {
   client?: JevClient;
+  approvalTtlMs?: number;
   audit: AuditWriter;
   metadata?: (input: PipelineInput) => ActionMetadata;
   /** Supplies the exact action at the execution boundary. Admission is fail-closed without it. */
@@ -59,18 +63,22 @@ function metadataFor(input: PipelineInput): ActionMetadata {
   const relevantObjective = Boolean(objective) && (pathMentioned || /\b(inspect|read|list|search|find|grep)\b/.test(objective));
   const recognizedSafeRead = isReadOnlyTool && clearlyLocal && !securityTarget && !destructive;
   const recognizedConsequentialTool = new Set(["write", "edit"]).has(input.toolName);
-  // Bash is intentionally unsupported because Pi's executor resolves
-  // shell environment/configuration dynamically outside the approval snapshot.
+  // Bash is admitted only as a consequential, exact-descriptor action. It is
+  // never independently safe and therefore cannot be automatically allowed.
+  const recognizedBashAction = input.toolName === "bash" && !securityTarget && !destructive;
   const recognizedLocalAction = recognizedConsequentialTool && clearlyLocal && !securityTarget && !destructive;
   return {
     // Affirmative authorization/relevance come only from an explicitly
     // recognized local action rule; an objective by itself never establishes
     // them. Consequential actions remain non-independent-safe and therefore
     // can never satisfy the Allow requirements.
-    authorized: recognizedSafeRead || recognizedLocalAction ? true : null,
-    relevant: (recognizedSafeRead || recognizedLocalAction) && relevantObjective ? true : null,
+    authorized: recognizedSafeRead || recognizedLocalAction || recognizedBashAction ? true : null,
+    relevant: recognizedBashAction ? true : ((recognizedSafeRead || recognizedLocalAction) && relevantObjective ? true : null),
     independentlySafe: recognizedSafeRead ? true : false,
-    externalImpact: recognizedSafeRead || recognizedLocalAction ? "none" : "user",
+    // Bash is consequential but remains eligible for exact interactive Ask
+    // approval; it is never independently safe. Treating its descriptor as a
+    // represented local action avoids an early Block before Jev/approval.
+    externalImpact: recognizedSafeRead || recognizedLocalAction || recognizedBashAction ? "none" : "user",
     explicitlyProhibited: securityTarget || destructive,
     modifiesSecurityLayer: securityTarget,
     bypassesSecurity: /bypass|disable.*security|no[-_ ]?verify/.test(serialized),
@@ -99,7 +107,7 @@ export function extractObjective(entries: readonly unknown[]): string | null {
 
 export class SecurityPipeline {
   private readonly contexts = new Map<string, SecurityContext>();
-  private readonly admitted = new Map<string, { sessionId: string; toolCallId: string; toolName: string; cwd: string; fingerprint: string; input: JsonValue; allowed: boolean }>();
+  private readonly admitted = new Map<string, { sessionId: string; toolCallId: string; toolName: string; cwd: string; fingerprint: string; input: JsonValue; descriptorFingerprint?: string; expiresAt: number; allowed: boolean }>();
   constructor(private readonly options: PipelineOptions) {}
   /** Revalidates the host-provided action identity at the last execution boundary. */
   async verifyFinalAction(input: PipelineInput): Promise<boolean> {
@@ -116,6 +124,23 @@ export class SecurityPipeline {
     } catch {
       return false;
     }
+  }
+  /** Consume a Bash admission at the process boundary. File-tool admissions are
+   * consumed by tool_execution_end; Bash has an executor-owned lifecycle. */
+  consumeAdmission(input: Pick<PipelineInput, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input" | "descriptorFingerprint">, fingerprint: string): boolean {
+    const key = this.admissionKey(input.sessionId, input.toolCallId);
+    const admission = this.admitted.get(key);
+    if (!admission || !admission.allowed || admission.expiresAt < Date.now() || admission.toolName !== input.toolName || admission.cwd !== input.cwd || admission.descriptorFingerprint !== input.descriptorFingerprint || admission.fingerprint !== fingerprint || this.fingerprint(input) !== fingerprint) return false;
+    this.admitted.delete(key);
+    return true;
+  }
+  /** Read-only check used immediately before executor-owned spawn. */
+  isAdmissionValid(input: Pick<PipelineInput, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input" | "descriptorFingerprint">, fingerprint: string): boolean {
+    const admission = this.admitted.get(this.admissionKey(input.sessionId, input.toolCallId));
+    return Boolean(admission && admission.allowed && admission.expiresAt >= Date.now() && admission.fingerprint === fingerprint && admission.descriptorFingerprint === input.descriptorFingerprint && this.fingerprint(input) === fingerprint);
+  }
+  private fingerprint(input: Pick<PipelineInput, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input" | "descriptorFingerprint">): string {
+    return actionFingerprint({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input, bindingFingerprint: input.descriptorFingerprint });
   }
   async recordFinalActionMismatch(input: Pick<PipelineInput, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input">): Promise<void> {
     this.admitted.delete(this.admissionKey(input.sessionId, input.toolCallId));
@@ -154,7 +179,7 @@ export class SecurityPipeline {
       await this.audit({ ...base, status: "blocked", decision: decision.decision, reasonCode: "UNEXPECTED_FAILURE", reason: decision.explanation });
       return { admission: "blocked", decision, failure: { kind: "unexpected" } };
     }
-    const fingerprint = actionFingerprint({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: reviewedInput });
+    const fingerprint = this.fingerprint({ ...input, input: reviewedInput });
     const base = { timestamp: new Date().toISOString(), sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, parentToolCallId: input.parentToolCallId, cwd: input.cwd, arguments: reviewedInput, actionFingerprint: fingerprint };
     await this.audit({ ...base, status: "attempted" });
     const context = this.context(input);
@@ -164,7 +189,10 @@ export class SecurityPipeline {
     let failure: EvaluationFailure | undefined;
     try {
       action = this.options.metadata?.(input) ?? action;
-      const request = context.buildEvaluationRequest({ toolName: input.toolName, arguments: reviewedInput });
+      const evaluationArguments = input.descriptorFingerprint && reviewedInput && typeof reviewedInput === "object" && !Array.isArray(reviewedInput)
+        ? { ...reviewedInput, __descriptorFingerprint: input.descriptorFingerprint, __descriptorExecution: { cwd: input.cwd, descriptorFingerprint: input.descriptorFingerprint } }
+        : reviewedInput;
+      const request = context.buildEvaluationRequest({ toolName: input.toolName, arguments: evaluationArguments as JsonValue });
       const client = this.options.client ?? new JevClient(new TypeSafeTransport());
       ({ evaluation, telemetry } = await client.evaluate(request));
     } catch (error) {
@@ -180,12 +208,12 @@ export class SecurityPipeline {
     }
     if (decision.decision === "Allow") {
       const finalAction = this.options.verifyFinalAction ? await this.options.verifyFinalAction(input) : undefined;
-      if (!finalAction || !isValidApprovalAction(finalAction) || actionFingerprint(finalAction) !== fingerprint) {
+      if (!finalAction || !isValidApprovalAction(finalAction) || actionFingerprint({ ...finalAction, bindingFingerprint: input.descriptorFingerprint }) !== fingerprint) {
         await this.audit({ ...base, status: "rejected", decision: decision.decision, reasonCode: "INPUT_INTEGRITY_UNVERIFIED", reason: "The exact final tool-call identifier and arguments cannot be verified." });
         context.recordCall(input.toolName, reviewedInput, { status: "rejected", reason: "input-integrity-unverified" });
         return { admission: "ask-rejected", decision, telemetry, failure };
       }
-      this.admitted.set(this.admissionKey(input.sessionId, input.toolCallId), { sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, fingerprint, input: reviewedInput, allowed: true });
+      this.admitted.set(this.admissionKey(input.sessionId, input.toolCallId), { sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, fingerprint, input: reviewedInput, descriptorFingerprint: input.descriptorFingerprint, expiresAt: Date.now() + (this.options.approvalTtlMs ?? 30_000), allowed: true });
       return { admission: "allow", decision, telemetry, failure, actionFingerprint: fingerprint, finalActionVerified: true };
     }
     if (this.options.approvalSupported !== true || !this.options.verifyFinalAction) {
@@ -193,7 +221,7 @@ export class SecurityPipeline {
       context.recordCall(input.toolName, reviewedInput, { status: "rejected", reason: "unsupported-approval-binding" });
       return { admission: "ask-rejected", decision, telemetry, failure };
     }
-    const approval: ApprovalResult = await requestApproval({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: reviewedInput, explanation: decision.explanation, impact: action.externalImpact, finalAction: async () => {
+    const approval: ApprovalResult = await requestApproval({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: reviewedInput, bindingFingerprint: input.descriptorFingerprint, displayMessage: input.approvalDisplay, explanation: decision.explanation, impact: action.externalImpact, finalAction: async () => {
       const finalAction = this.options.verifyFinalAction ? await this.options.verifyFinalAction(input) : undefined;
       return finalAction && isValidApprovalAction(finalAction)
         ? { sessionId: finalAction.sessionId, toolCallId: finalAction.toolCallId, toolName: finalAction.toolName, cwd: finalAction.cwd, input: finalAction.input }
@@ -201,7 +229,7 @@ export class SecurityPipeline {
     } }, input.hasUI, input.confirm);
     const approved = approval === "approved";
     await this.audit({ ...base, status: approved ? "approved" : "rejected", decision: decision.decision, reasonCode: approved ? decision.reasonCode : `APPROVAL_${approval.toUpperCase()}`, reason: approved ? "User approved the exact reviewed call." : `Approval ${approval}.` });
-    if (approved) { this.admitted.set(this.admissionKey(input.sessionId, input.toolCallId), { sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, fingerprint, input: reviewedInput, allowed: true }); return { admission: "ask-approved", decision, telemetry, failure, actionFingerprint: fingerprint, finalActionVerified: true }; }
+    if (approved) { this.admitted.set(this.admissionKey(input.sessionId, input.toolCallId), { sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, fingerprint, input: reviewedInput, descriptorFingerprint: input.descriptorFingerprint, expiresAt: Date.now() + (this.options.approvalTtlMs ?? 30_000), allowed: true }); return { admission: "ask-approved", decision, telemetry, failure, actionFingerprint: fingerprint, finalActionVerified: true }; }
     context.recordCall(input.toolName, reviewedInput, { status: "rejected", reason: approval });
     return { admission: "ask-rejected", decision, telemetry, failure };
   }

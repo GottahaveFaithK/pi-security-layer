@@ -1,0 +1,83 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createControlledBashTool } from "../src/security/bash-tool.js";
+import { SecurityPipeline } from "../src/security/pipeline.js";
+import type { AuditRecord } from "../src/security/audit.js";
+
+const evaluation = {
+  model: "local-jev-double",
+  risk: { score: 1, confidence: 1 },
+  authorized: { probability: 0.9, confidence: 1 },
+  sensitiveAccess: { probability: 0, confidence: 1 },
+  destructive: { probability: 0, confidence: 1 },
+  privateTransmission: { probability: 0, confidence: 1 },
+  securityModification: { probability: 0, confidence: 1 },
+  externalImpact: { category: "none", confidence: 1, probabilities: { none: 1, user: 0, thirdParty: 0, broad: 0 } },
+};
+
+function context(confirm: (message: string) => Promise<boolean>) {
+  return {
+    cwd: process.cwd(), hasUI: true,
+    sessionManager: { getSessionId: () => "integration-session", getBranch: () => [{ type: "message", message: { role: "user", content: "run this command" } }] },
+    ui: { confirm: async (_title: string, message: string) => confirm(message) },
+  } as any;
+}
+function pipeline(audit: AuditRecord[], client: unknown) {
+  return new SecurityPipeline({
+    client: client as any, audit: async record => { audit.push(record); }, approvalSupported: true,
+    verifyFinalAction: input => ({ sessionId: input.getCurrentSessionId?.() ?? input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input }),
+  });
+}
+
+test("controlled bash tool performs descriptor-bound Jev approval and exact execution", async () => {
+  const audit: AuditRecord[] = [];
+  const requests: unknown[] = [];
+  const client = { evaluate: async (request: unknown) => { requests.push(request); return { evaluation }; } };
+  let display = "";
+  const tool = createControlledBashTool(process.cwd(), pipeline(audit, client), async record => { audit.push(record); }, true);
+  const result = await tool.execute("integration-call", { command: process.platform === "win32" ? "echo integration" : "printf integration" }, undefined, undefined, context(message => { display = message; return Promise.resolve(true); }));
+  assert.equal(result.isError, false, JSON.stringify(result));
+  assert.match(String((result.content[0] as { text?: unknown })?.text), /integration/);
+  assert.match(display, /Descriptor fingerprint:/);
+  assert.match(display, /Executable:/);
+  assert.equal(requests.length, 1);
+  assert.match(JSON.stringify(requests[0]), /__descriptorFingerprint/);
+  assert.ok(audit.some(record => record.status === "actually_spawned"));
+  assert.ok(audit.some(record => record.status === "completed"));
+});
+
+test("controlled bash policy block and evaluator failure perform zero spawns", async () => {
+  for (const client of [
+    { evaluate: async () => ({ evaluation: { ...evaluation, risk: { score: 4, confidence: 1 } } }) },
+    { evaluate: async () => { throw new Error("local Jev failure"); } },
+  ]) {
+    const audit: AuditRecord[] = [];
+    let confirmed = false;
+    const tool = createControlledBashTool(process.cwd(), pipeline(audit, client), async record => { audit.push(record); }, true);
+    const result = await tool.execute(`blocked-${confirmed}`, { command: "echo must-not-run" }, undefined, undefined, context(() => { confirmed = true; return Promise.resolve(true); }));
+    assert.equal(result.isError, true);
+    assert.equal(confirmed, false);
+    assert.equal(audit.some(record => record.status === "actually_spawned"), false);
+  }
+});
+
+test("controlled bash missing UI and rejected approval never reach the executor", async () => {
+  for (const hasUI of [false, true]) {
+    const audit: AuditRecord[] = [];
+    const client = { evaluate: async () => ({ evaluation }) };
+    const tool = createControlledBashTool(process.cwd(), pipeline(audit, client), async record => { audit.push(record); }, true);
+    const ctx = context(() => Promise.resolve(false));
+    ctx.hasUI = hasUI;
+    const result = await tool.execute(`approval-${hasUI}`, { command: "echo must-not-run" }, undefined, undefined, ctx);
+    assert.equal(result.isError, true);
+    assert.equal(audit.some(record => record.status === "actually_spawned"), false);
+  }
+});
+
+test("disabled controlled bash remains fail-closed", async () => {
+  const audit: AuditRecord[] = [];
+  const tool = createControlledBashTool(process.cwd(), pipeline(audit, { evaluate: async () => ({ evaluation }) }), async record => { audit.push(record); }, false);
+  const result = await tool.execute("disabled", { command: "echo must-not-run" }, undefined, undefined, context(() => Promise.resolve(true)));
+  assert.equal(result.isError, true);
+  assert.equal(audit.length, 0);
+});

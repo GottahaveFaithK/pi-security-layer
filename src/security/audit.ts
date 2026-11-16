@@ -2,7 +2,7 @@ import { appendFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import type { TelemetryRecord, UsageTelemetry } from "../jev/types.js";
 
-export type AuditStatus = "attempted" | "evaluated" | "approved" | "rejected" | "blocked" | "executed";
+export type AuditStatus = "attempted" | "evaluated" | "approved" | "rejected" | "blocked" | "executed" | "admitted" | "spawn_attempted" | "spawn_failed" | "actually_spawned" | "completed" | "timed_out" | "cancelled";
 export interface AuditRecord {
   timestamp: string;
   status: AuditStatus;
@@ -23,6 +23,12 @@ export interface AuditRecord {
   isError?: boolean;
   cwd?: string;
   arguments?: unknown;
+  processId?: number;
+  exitCode?: number | null;
+  terminalOutcome?: string;
+  /** Evidence for executor-owned helper processes, such as Windows tree termination. */
+  processRole?: "target" | "tree-kill-helper";
+  helperOutcome?: "created" | "failed";
 }
 
 const SENSITIVE_KEY = /(token|secret|password|credential|api[_-]?key|authorization|cookie)/i;

@@ -1,0 +1,39 @@
+import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, AgentToolUpdateCallback } from "@earendil-works/pi-agent-core";
+import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { bashApprovalDisplay, buildBashDescriptor } from "./bash-descriptor.js";
+import { BashExecutor } from "./bash-executor.js";
+import { actionFingerprint } from "./approval.js";
+import { extractObjective, type AuditWriter, type SecurityPipeline } from "./pipeline.js";
+
+export function createControlledBashTool(cwd: string, pipeline: SecurityPipeline, audit: AuditWriter, enabled = false): ToolDefinition<any, any, any> {
+  const original = createBashToolDefinition(cwd) as ToolDefinition<any, any, any>;
+  return {
+    ...original,
+    async execute(toolCallId: string, params: { command: string; timeout?: number }, signal: AbortSignal | undefined, onUpdate: AgentToolUpdateCallback<any> | undefined, ctx: ExtensionToolContext): Promise<AgentToolResult<any>> {
+      if (!enabled) return { content: [{ type: "text", text: "Security layer blocked bash: mandatory Pi and Windows runtime validation is incomplete; Bash is disabled by default." }], isError: true, details: { securityBlocked: true, reasonCode: "BASH_RUNTIME_VALIDATION_INCOMPLETE" } };
+      let descriptor;
+      try { descriptor = buildBashDescriptor({ sessionId: ctx.sessionManager.getSessionId(), toolCallId, command: params.command, cwd: ctx.cwd, timeoutSeconds: params.timeout, environment: process.env }); }
+      catch { return { content: [{ type: "text", text: "Security layer blocked bash: controlled shell unavailable or invalid descriptor." }], isError: true, details: { securityBlocked: true, reasonCode: "UNSUPPORTED_SHELL" } }; }
+      const input = JSON.parse(JSON.stringify(params));
+      const pipelineInput = { sessionId: descriptor.sessionId, toolCallId, toolName: "bash", input, cwd: descriptor.cwd, descriptorFingerprint: descriptor.fingerprint, approvalDisplay: bashApprovalDisplay(descriptor), objective: extractObjective(ctx.sessionManager.getBranch()), hasUI: ctx.hasUI, confirm: (title: string, message: string, opts?: { timeout?: number }) => ctx.ui.confirm(title, message, opts), getCurrentSessionId: () => ctx.sessionManager.getSessionId() };
+      const result = await pipeline.preflight(pipelineInput);
+      const expected = actionFingerprint({ sessionId: descriptor.sessionId, toolCallId, toolName: "bash", cwd: descriptor.cwd, input, bindingFingerprint: descriptor.fingerprint });
+      if (!(result.admission === "allow" || result.admission === "ask-approved") || result.actionFingerprint !== expected || result.finalActionVerified !== true) return { content: [{ type: "text", text: `Security layer blocked bash: ${result.decision.explanation}` }], isError: true, details: { securityBlocked: true, reasonCode: result.decision.reasonCode } };
+      if (signal?.aborted || !(await pipeline.verifyFinalAction(pipelineInput))) return { content: [{ type: "text", text: "Security layer blocked bash: final identity check failed." }], isError: true, details: { securityBlocked: true, reasonCode: "INPUT_INTEGRITY_UNVERIFIED" } };
+      const execution = await new BashExecutor({ audit, beforeSpawn: () => {
+        // This synchronous callback is the authoritative last check. It
+        // re-reads the live session identity and effective deadline immediately
+        // before consuming the one-time admission and calling spawn().
+        if (signal?.aborted || (descriptor.effectiveDeadlineMs !== undefined && Date.now() >= descriptor.effectiveDeadlineMs)) return false;
+        if (ctx.sessionManager.getSessionId() !== descriptor.sessionId) return false;
+        if (descriptor.toolName !== "bash" || pipelineInput.toolCallId !== toolCallId) return false;
+        if (!pipeline.isAdmissionValid(pipelineInput, expected)) return false;
+        return pipeline.consumeAdmission(pipelineInput, expected);
+      } }).execute(descriptor, signal);
+      const text = `${execution.stdout}${execution.stderr}${execution.status === "completed" ? "" : `\nCommand ${execution.status}.`}`;
+      onUpdate?.({ content: [{ type: "text", text }], details: undefined });
+      return { content: [{ type: "text", text: text || "(no output)" }], isError: execution.status !== "completed" || execution.exitCode !== 0, details: { status: execution.status, exitCode: execution.exitCode } };
+    },
+  };
+}
