@@ -52,6 +52,24 @@ test("requests contain only bounded observable calls and the objective", () => {
   assert.deepEqual(request.previousCalls?.map((item) => item.toolName), ["one", "two"]);
 });
 
+test("normalizes a constructor objective", () => {
+  assert.equal(new SecurityContext("  objective  ").snapshot().objective, "objective");
+});
+
+test("recovers an unavailable objective once and preserves it", () => {
+  const context = new SecurityContext();
+  assert.equal(context.setObjectiveIfUnavailable("  Inspect sample.txt  "), true);
+  assert.equal(context.snapshot().objective, "Inspect sample.txt");
+  assert.equal(context.setObjectiveIfUnavailable("Stale later objective"), false);
+  assert.equal(context.snapshot().objective, "Inspect sample.txt");
+});
+
+test("rejects empty objective recovery candidates", () => {
+  const context = new SecurityContext();
+  assert.equal(context.setObjectiveIfUnavailable("   "), false);
+  assert.equal(context.snapshot().objective, null);
+});
+
 test("rejects requests without an objective", () => {
   assert.equal(new SecurityContext().snapshot().objective, null);
   assert.throws(() => new SecurityContext().buildEvaluationRequest({ toolName: "read", arguments: null }), MissingObjectiveError);

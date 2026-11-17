@@ -13,6 +13,8 @@ export interface ObservableToolCall {
 
 export interface EvaluationRequest {
   objective: string;
+  /** The latest clearly relevant explicit instruction, kept separate from the broader objective. */
+  currentInstruction?: string;
   proposedToolName: string;
   proposedArguments: JsonValue;
   previousCalls?: ObservableToolCall[];

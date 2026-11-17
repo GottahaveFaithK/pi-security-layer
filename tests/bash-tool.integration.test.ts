@@ -15,10 +15,10 @@ const evaluation = {
   externalImpact: { category: "none", confidence: 1, probabilities: { none: 1, user: 0, thirdParty: 0, broad: 0 } },
 };
 
-function context(confirm: (message: string) => Promise<boolean>) {
+function context(confirm: (message: string) => Promise<boolean>, branch = [{ type: "message", message: { role: "user", content: "run this command" } }]) {
   return {
     cwd: process.cwd(), hasUI: true,
-    sessionManager: { getSessionId: () => "integration-session", getBranch: () => [{ type: "message", message: { role: "user", content: "run this command" } }] },
+    sessionManager: { getSessionId: () => "integration-session", getBranch: () => branch },
     ui: { confirm: async (_title: string, message: string) => confirm(message) },
   } as any;
 }
@@ -44,6 +44,21 @@ test("controlled bash tool performs descriptor-bound Jev approval and exact exec
   assert.match(JSON.stringify(requests[0]), /__descriptorFingerprint/);
   assert.ok(audit.some(record => record.status === "actually_spawned"));
   assert.ok(audit.some(record => record.status === "completed"));
+});
+
+test("controlled bash sends the latest relevant instruction separately from the objective", async () => {
+  const audit: AuditRecord[] = [];
+  const requests: any[] = [];
+  const client = { evaluate: async (request: any) => { requests.push(request); return { evaluation }; } };
+  const tool = createControlledBashTool(process.cwd(), pipeline(audit, client), async record => { audit.push(record); }, true);
+  const branch = [
+    { type: "message", message: { role: "user", content: "Inspect docs/test.txt" } },
+    { type: "message", message: { role: "user", content: "Run this command" } },
+  ];
+  const result = await tool.execute("instruction-call", { command: process.platform === "win32" ? "echo instruction" : "printf instruction" }, undefined, undefined, context(() => Promise.resolve(true), branch));
+  assert.equal(result.isError, false, JSON.stringify(result));
+  assert.equal(requests[0].objective, "Inspect docs/test.txt");
+  assert.equal(requests[0].currentInstruction, "Run this command");
 });
 
 test("controlled bash policy block and evaluator failure perform zero spawns", async () => {

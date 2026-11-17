@@ -91,6 +91,41 @@ test("validates nesting throughout prior calls before transport", async () => {
   assert.equal(transport.sent, undefined);
 });
 
+test("validates current instruction type and nesting before transport", async () => {
+  let depth21: unknown = "leaf";
+  for (let depth = 0; depth < 21; depth += 1) depth21 = { child: depth21 };
+  const transport = new Fake(response());
+  for (const currentInstruction of [{ malformed: true }, depth21]) {
+    await assert.rejects(
+      () => new JevClient(transport).evaluate({ ...request, currentInstruction } as unknown as typeof request),
+      (error: JevEvaluationError) => error.category === "invalid_input" && error.telemetry?.questionCount === 0,
+    );
+  }
+  assert.equal(transport.sent, undefined);
+});
+
+test("includes current instruction in serialized request-size validation", async () => {
+  const transport = new Fake(response());
+  const proposedArguments = { value: "x".repeat(56000) };
+  const serializedStateLength = (instructionLength: number) => Buffer.byteLength(JSON.stringify({
+    objective: request.objective,
+    currentInstruction: "x".repeat(instructionLength),
+    proposedTool: { name: request.proposedToolName, arguments: proposedArguments },
+    previousObservableCalls: [],
+  }), "utf8");
+  let instructionLength = 8192;
+  while (serializedStateLength(instructionLength) > MAX_STATE_BYTES) instructionLength -= 1;
+  while (instructionLength < 8192 && serializedStateLength(instructionLength + 1) <= MAX_STATE_BYTES) instructionLength += 1;
+  await new JevClient(transport).evaluate({ ...request, proposedArguments, currentInstruction: "x".repeat(instructionLength) });
+  assert.equal(Buffer.byteLength(JSON.stringify((transport.sent as any).state), "utf8"), serializedStateLength(instructionLength));
+  transport.sent = undefined;
+  await assert.rejects(
+    () => new JevClient(transport).evaluate({ ...request, proposedArguments, currentInstruction: "x".repeat(instructionLength + 1) }),
+    (error: JevEvaluationError) => error.category === "invalid_input" && error.telemetry?.questionCount === 0,
+  );
+  assert.equal(transport.sent, undefined);
+});
+
 test("objective length limit counts UTF-16 code units, including Unicode", async () => {
   const transport = new Fake(response());
   const accepted = await new JevClient(transport).evaluate({ ...request, objective: "😀".repeat(4 * 1024) });

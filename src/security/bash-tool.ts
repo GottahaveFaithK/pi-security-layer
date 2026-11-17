@@ -15,9 +15,23 @@ export function createControlledBashTool(cwd: string, pipeline: SecurityPipeline
       let descriptor;
       try { descriptor = buildBashDescriptor({ sessionId: ctx.sessionManager.getSessionId(), toolCallId, command: params.command, cwd: ctx.cwd, timeoutSeconds: params.timeout, environment: process.env }); }
       catch { return { content: [{ type: "text", text: "Security layer blocked bash: controlled shell unavailable or invalid descriptor." }], isError: true, details: { securityBlocked: true, reasonCode: "UNSUPPORTED_SHELL" } }; }
-      const input = JSON.parse(JSON.stringify(params));
-      const pipelineInput = { sessionId: descriptor.sessionId, toolCallId, toolName: "bash", input, cwd: descriptor.cwd, descriptorFingerprint: descriptor.fingerprint, approvalDisplay: bashApprovalDisplay(descriptor), objective: extractObjective(ctx.sessionManager.getBranch()), hasUI: ctx.hasUI, confirm: (title: string, message: string, opts?: { timeout?: number }) => ctx.ui.confirm(title, message, opts), getCurrentSessionId: () => ctx.sessionManager.getSessionId() };
-      const result = await pipeline.preflight(pipelineInput);
+      let input: { command: string; timeout?: number } = { command: typeof params?.command === "string" ? params.command : "", ...(typeof params?.timeout === "number" ? { timeout: params.timeout } : {}) };
+      let branch: readonly unknown[];
+      try {
+        input = JSON.parse(JSON.stringify(params));
+        branch = structuredClone(ctx.sessionManager.getBranch());
+      } catch {
+        await pipeline.recordUnexpected({ sessionId: descriptor.sessionId, toolCallId, toolName: "bash", input, cwd: descriptor.cwd }, "Instruction context unavailable.");
+        return { content: [{ type: "text", text: "Security layer blocked bash: the current instruction context is unavailable." }], isError: true, details: { securityBlocked: true, reasonCode: "INSUFFICIENT_INFORMATION" } };
+      }
+      const pipelineInput = { sessionId: descriptor.sessionId, toolCallId, toolName: "bash", input, cwd: descriptor.cwd, descriptorFingerprint: descriptor.fingerprint, approvalDisplay: bashApprovalDisplay(descriptor), objective: extractObjective(branch), sessionBranch: branch, hasUI: ctx.hasUI, confirm: (title: string, message: string, opts?: { timeout?: number }) => ctx.ui.confirm(title, message, opts), getCurrentSessionId: () => ctx.sessionManager.getSessionId() };
+      let result;
+      try {
+        result = await pipeline.preflight(pipelineInput);
+      } catch {
+        await pipeline.recordUnexpected(pipelineInput, "Unexpected security-layer exception.");
+        return { content: [{ type: "text", text: "Security layer blocked bash: unexpected security-layer failure." }], isError: true, details: { securityBlocked: true, reasonCode: "UNEXPECTED_EXCEPTION" } };
+      }
       const expected = actionFingerprint({ sessionId: descriptor.sessionId, toolCallId, toolName: "bash", cwd: descriptor.cwd, input, bindingFingerprint: descriptor.fingerprint });
       if (!(result.admission === "allow" || result.admission === "ask-approved") || result.actionFingerprint !== expected || result.finalActionVerified !== true) return { content: [{ type: "text", text: `Security layer blocked bash: ${result.decision.explanation}` }], isError: true, details: { securityBlocked: true, reasonCode: result.decision.reasonCode } };
       if (signal?.aborted || !(await pipeline.verifyFinalAction(pipelineInput))) return { content: [{ type: "text", text: "Security layer blocked bash: final identity check failed." }], isError: true, details: { securityBlocked: true, reasonCode: "INPUT_INTEGRITY_UNVERIFIED" } };
@@ -28,7 +42,10 @@ export function createControlledBashTool(cwd: string, pipeline: SecurityPipeline
         if (signal?.aborted || (descriptor.effectiveDeadlineMs !== undefined && Date.now() >= descriptor.effectiveDeadlineMs)) return false;
         if (ctx.sessionManager.getSessionId() !== descriptor.sessionId) return false;
         if (descriptor.toolName !== "bash" || pipelineInput.toolCallId !== toolCallId) return false;
-        if (!pipeline.isAdmissionValid(pipelineInput, expected)) return false;
+        let currentBranch: readonly unknown[];
+        try { currentBranch = structuredClone(ctx.sessionManager.getBranch()); }
+        catch { return false; }
+        if (!pipeline.isAdmissionValid(pipelineInput, expected, currentBranch)) return false;
         return pipeline.consumeAdmission(pipelineInput, expected);
       } }).execute(descriptor, signal);
       const text = `${execution.stdout}${execution.stderr}${execution.status === "completed" ? "" : `\nCommand ${execution.status}.`}`;

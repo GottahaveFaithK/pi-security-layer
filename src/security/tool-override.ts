@@ -35,13 +35,15 @@ export function createSecurityWrappedTool<TDetails = unknown, TState = unknown>(
       try {
         reviewedInput = snapshot(params);
         freeze(reviewedInput);
+        const branch = structuredClone(ctx.sessionManager.getBranch());
         base = {
           sessionId: ctx.sessionManager.getSessionId(),
           toolCallId,
           toolName: original.name,
           input: reviewedInput,
           cwd: ctx.cwd,
-          objective: extractObjective(ctx.sessionManager.getBranch()),
+          objective: extractObjective(branch),
+          sessionBranch: branch,
           hasUI: ctx.hasUI,
           confirm: (title, message, opts) => ctx.ui.confirm(title, message, opts),
           getCurrentSessionId: () => ctx.sessionManager.getSessionId(),
@@ -88,6 +90,24 @@ export function createSecurityWrappedTool<TDetails = unknown, TState = unknown>(
         return {
           content: [{ type: "text", text: `Security layer blocked ${original.name}: the final tool-call identity changed before execution.` }],
           details: { securityBlocked: true, reasonCode: "INPUT_INTEGRITY_UNVERIFIED" } as TDetails,
+          isError: true,
+        };
+      }
+      let currentBranch: readonly unknown[];
+      try { currentBranch = structuredClone(ctx.sessionManager.getBranch()); }
+      catch {
+        await options.pipeline.recordFinalActionMismatch(base);
+        return {
+          content: [{ type: "text", text: `Security layer blocked ${original.name}: the current instruction context is unavailable.` }],
+          details: { securityBlocked: true, reasonCode: "INSUFFICIENT_INFORMATION" } as TDetails,
+          isError: true,
+        };
+      }
+      if (typeof options.pipeline.isAdmissionValid === "function" && !options.pipeline.isAdmissionValid(base, fingerprint, currentBranch)) {
+        await options.pipeline.recordFinalActionMismatch(base);
+        return {
+          content: [{ type: "text", text: `Security layer blocked ${original.name}: the instruction context changed before execution.` }],
+          details: { securityBlocked: true, reasonCode: "INSUFFICIENT_INFORMATION" } as TDetails,
           isError: true,
         };
       }

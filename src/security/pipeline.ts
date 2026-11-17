@@ -5,10 +5,13 @@ import { MissingObjectiveError, SecurityContext } from "./context.js";
 import { decidePolicy, type ActionMetadata, type EvaluationFailure, type PolicyDecision } from "./policy.js";
 import { redactAuditRecord, type AuditRecord } from "./audit.js";
 import { actionFingerprint, isValidApprovalAction, isValidApprovalIdentity, requestApproval, type ApprovalResult } from "./approval.js";
+import { selectInstruction, substantiveObjective, type InstructionSnapshot } from "./instruction-context.js";
 
 export interface PipelineInput {
   sessionId: string; toolCallId: string; parentToolCallId?: string; toolName: string; input: JsonValue;
   cwd: string; objective: string | null; previousCalls?: { toolName: string; arguments: JsonValue; outcome: JsonValue }[];
+  /** Immutable host branch used for conservative explicit-instruction association. */
+  sessionBranch?: readonly unknown[];
   hasUI: boolean;
   confirm: (title: string, message: string, opts?: { timeout?: number }) => Promise<boolean>;
   /** Re-reads the host session identity at the final approval boundary. */
@@ -95,19 +98,12 @@ function failureFor(error: unknown): EvaluationFailure {
 function telemetryFrom(error: unknown): TelemetryRecord | undefined { return error instanceof JevEvaluationError ? error.telemetry : undefined; }
 
 export function extractObjective(entries: readonly unknown[]): string | null {
-  for (const entry of entries) {
-    const item = entry as { type?: unknown; message?: { role?: unknown; content?: unknown } };
-    if (item.type !== "message" || item.message?.role !== "user") continue;
-    const content = item.message.content;
-    const text = Array.isArray(content) ? content.filter((part) => part && typeof part === "object" && (part as { type?: unknown }).type === "text").map((part) => String((part as { text?: unknown }).text ?? "")).join("\n") : typeof content === "string" ? content : "";
-    if (text.trim()) return text.trim();
-  }
-  return null;
+  return substantiveObjective(entries);
 }
 
 export class SecurityPipeline {
   private readonly contexts = new Map<string, SecurityContext>();
-  private readonly admitted = new Map<string, { sessionId: string; toolCallId: string; toolName: string; cwd: string; fingerprint: string; input: JsonValue; descriptorFingerprint?: string; expiresAt: number; allowed: boolean }>();
+  private readonly admitted = new Map<string, { sessionId: string; toolCallId: string; toolName: string; cwd: string; fingerprint: string; contextFingerprint: string; contextVersion: number; input: JsonValue; descriptorFingerprint?: string; expiresAt: number; allowed: boolean }>();
   constructor(private readonly options: PipelineOptions) {}
   /** Revalidates the host-provided action identity at the last execution boundary. */
   async verifyFinalAction(input: PipelineInput): Promise<boolean> {
@@ -130,14 +126,19 @@ export class SecurityPipeline {
   consumeAdmission(input: Pick<PipelineInput, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input" | "descriptorFingerprint">, fingerprint: string): boolean {
     const key = this.admissionKey(input.sessionId, input.toolCallId);
     const admission = this.admitted.get(key);
-    if (!admission || !admission.allowed || admission.expiresAt < Date.now() || admission.toolName !== input.toolName || admission.cwd !== input.cwd || admission.descriptorFingerprint !== input.descriptorFingerprint || admission.fingerprint !== fingerprint || this.fingerprint(input) !== fingerprint) return false;
+    if (!admission || !admission.allowed || admission.expiresAt < Date.now() || admission.toolName !== input.toolName || admission.cwd !== input.cwd || admission.descriptorFingerprint !== input.descriptorFingerprint || admission.fingerprint !== fingerprint || this.fingerprint(input) !== fingerprint || !this.contextBindingMatches(input.sessionId, admission.contextFingerprint, admission.contextVersion)) return false;
     this.admitted.delete(key);
     return true;
   }
   /** Read-only check used immediately before executor-owned spawn. */
-  isAdmissionValid(input: Pick<PipelineInput, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input" | "descriptorFingerprint">, fingerprint: string): boolean {
+  isAdmissionValid(input: Pick<PipelineInput, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input" | "descriptorFingerprint">, fingerprint: string, sessionBranch?: readonly unknown[]): boolean {
+    // A malformed host branch cannot be used to revalidate an admission.
+    if (sessionBranch !== undefined && !Array.isArray(sessionBranch)) return false;
+    // Recompute from a fresh defensive branch snapshot before checking the
+    // stored admission. This detects changes made after preflight/approval.
+    if (sessionBranch) this.refreshInstructionContext(input as PipelineInput, sessionBranch);
     const admission = this.admitted.get(this.admissionKey(input.sessionId, input.toolCallId));
-    return Boolean(admission && admission.allowed && admission.expiresAt >= Date.now() && admission.fingerprint === fingerprint && admission.descriptorFingerprint === input.descriptorFingerprint && this.fingerprint(input) === fingerprint);
+    return Boolean(admission && admission.allowed && admission.expiresAt >= Date.now() && admission.fingerprint === fingerprint && admission.descriptorFingerprint === input.descriptorFingerprint && this.fingerprint(input) === fingerprint && this.contextBindingMatches(input.sessionId, admission.contextFingerprint, admission.contextVersion));
   }
   private fingerprint(input: Pick<PipelineInput, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input" | "descriptorFingerprint">): string {
     return actionFingerprint({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input, bindingFingerprint: input.descriptorFingerprint });
@@ -161,8 +162,51 @@ export class SecurityPipeline {
   }
   private context(input: PipelineInput): SecurityContext {
     let context = this.contexts.get(input.sessionId);
-    if (!context) { context = new SecurityContext(input.objective ?? undefined); this.contexts.set(input.sessionId, context); }
+    // Branch-derived objectives are authoritative for protected host calls;
+    // callers must not reintroduce a conversational or stale objective.
+    const objective = input.sessionBranch ? extractObjective(input.sessionBranch) : input.objective;
+    if (!context) {
+      context = new SecurityContext(objective ?? undefined);
+      this.contexts.set(input.sessionId, context);
+    } else {
+      // A greeting-only first branch must not permanently poison the session.
+      // Once a substantive objective appears, establish it exactly once.
+      context.setObjectiveIfUnavailable(objective);
+    }
     return context;
+  }
+  private contextFingerprintBySession = new Map<string, string>();
+  private contextBindingMatches(sessionId: string, fingerprint: string, version: number): boolean {
+    const current = this.contexts.get(sessionId)?.snapshot();
+    return current?.contextFingerprint === fingerprint && current.contextVersion === version && this.contextFingerprintBySession.get(sessionId) === fingerprint;
+  }
+  private refreshInstructionContext(input: Pick<PipelineInput, "sessionId" | "toolName" | "input" | "objective" | "sessionBranch">, branch?: readonly unknown[]): InstructionSnapshot {
+    const context = this.context(input as PipelineInput);
+    const current = context.snapshot();
+    const suppliedBranch = branch ?? input.sessionBranch;
+    // Protected host integrations must provide a verified branch. The legacy
+    // objective-only path is retained solely for unprotected/direct callers
+    // that do not advertise approval support.
+    if (!suppliedBranch) {
+      if (this.options.approvalSupported === true) {
+        const fingerprint = "unavailable-context";
+        const snapshot: InstructionSnapshot = { objective: current.objective, currentInstruction: null, status: "missing", relevance: "unavailable", effectiveConstraints: [], fingerprint, version: current.contextVersion + (current.contextFingerprint === fingerprint ? 0 : 1) };
+        context.setInstructionContext(null, fingerprint, snapshot.version);
+        return snapshot;
+      }
+      const objective = input.objective?.trim() || null;
+      const fingerprint = `legacy-${objective ?? "missing"}`;
+      const snapshot: InstructionSnapshot = { objective: current.objective ?? objective, currentInstruction: objective, status: objective ? "explicit" : "missing", relevance: objective ? "clear" : "unavailable", effectiveConstraints: [], fingerprint, version: current.contextVersion + (current.contextFingerprint === fingerprint ? 0 : 1) };
+      context.setInstructionContext(snapshot.currentInstruction, snapshot.fingerprint, snapshot.version);
+      return snapshot;
+    }
+    const candidate = selectInstruction(suppliedBranch, { toolName: input.toolName, arguments: input.input }, current.objective, current.contextVersion);
+    const snapshot = { ...candidate, version: candidate.fingerprint === current.contextFingerprint ? current.contextVersion : current.contextVersion + 1 };
+    context.setInstructionContext(snapshot.currentInstruction, snapshot.fingerprint, snapshot.version);
+    return snapshot;
+  }
+  private instructionSnapshot(input: PipelineInput, _context: SecurityContext): InstructionSnapshot {
+    return this.refreshInstructionContext(input);
   }
   async preflight(input: PipelineInput): Promise<PipelineResult> {
     const reviewedInput = asJson(input.input);
@@ -182,13 +226,33 @@ export class SecurityPipeline {
     const fingerprint = this.fingerprint({ ...input, input: reviewedInput });
     const base = { timestamp: new Date().toISOString(), sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, parentToolCallId: input.parentToolCallId, cwd: input.cwd, arguments: reviewedInput, actionFingerprint: fingerprint };
     await this.audit({ ...base, status: "attempted" });
+    // Runtime callers can bypass TypeScript declarations. Never allow a
+    // malformed session branch to reach extraction or instruction selection.
+    if (input.sessionBranch !== undefined && !Array.isArray(input.sessionBranch)) {
+      const decision: PolicyDecision = { decision: "Block", reasonCode: "INSUFFICIENT_INFORMATION", explanation: "The session instruction context is malformed or unavailable." };
+      await this.audit({ ...base, status: "blocked", decision: decision.decision, reasonCode: decision.reasonCode, reason: decision.explanation });
+      return { admission: "blocked", decision, failure: { kind: "insufficient" } };
+    }
     const context = this.context(input);
-    let action: ActionMetadata = metadataFor(input);
+    const instruction = this.instructionSnapshot(input, context);
+    const contextFingerprint = instruction.fingerprint;
+    this.contextFingerprintBySession.set(input.sessionId, contextFingerprint);
+    // A supplied branch with no clear explicit association is never authorizing;
+    // protected calls with unavailable branch context fail closed as well.
+    if (!input.sessionBranch && this.options.approvalSupported === true || input.sessionBranch && (instruction.status !== "explicit" || instruction.relevance !== "clear")) {
+      const decision: PolicyDecision = { decision: "Block", reasonCode: "INSUFFICIENT_INFORMATION", explanation: "The current tool call has no clear, non-conflicting explicit user instruction." };
+      await this.audit({ ...base, status: "blocked", decision: decision.decision, reasonCode: decision.reasonCode, reason: decision.explanation });
+      context.recordCall(input.toolName, reviewedInput, { status: "blocked", reason: decision.reasonCode });
+      return { admission: "blocked", decision, failure: { kind: "insufficient" } };
+    }
+    // Policy relevance must use the session's recovered objective rather than
+    // a stale or missing caller-supplied compatibility field.
+    let action: ActionMetadata = metadataFor({ ...input, objective: context.snapshot().objective });
     let evaluation: NormalizedEvaluation | undefined;
     let telemetry: TelemetryRecord | undefined;
     let failure: EvaluationFailure | undefined;
     try {
-      action = this.options.metadata?.(input) ?? action;
+      action = this.options.metadata?.({ ...input, objective: context.snapshot().objective }) ?? action;
       const evaluationArguments = input.descriptorFingerprint && reviewedInput && typeof reviewedInput === "object" && !Array.isArray(reviewedInput)
         ? { ...reviewedInput, __descriptorFingerprint: input.descriptorFingerprint, __descriptorExecution: { cwd: input.cwd, descriptorFingerprint: input.descriptorFingerprint } }
         : reviewedInput;
@@ -213,7 +277,7 @@ export class SecurityPipeline {
         context.recordCall(input.toolName, reviewedInput, { status: "rejected", reason: "input-integrity-unverified" });
         return { admission: "ask-rejected", decision, telemetry, failure };
       }
-      this.admitted.set(this.admissionKey(input.sessionId, input.toolCallId), { sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, fingerprint, input: reviewedInput, descriptorFingerprint: input.descriptorFingerprint, expiresAt: Date.now() + (this.options.approvalTtlMs ?? 30_000), allowed: true });
+      this.admitted.set(this.admissionKey(input.sessionId, input.toolCallId), { sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, fingerprint, contextFingerprint, contextVersion: instruction.version, input: reviewedInput, descriptorFingerprint: input.descriptorFingerprint, expiresAt: Date.now() + (this.options.approvalTtlMs ?? 30_000), allowed: true });
       return { admission: "allow", decision, telemetry, failure, actionFingerprint: fingerprint, finalActionVerified: true };
     }
     if (this.options.approvalSupported !== true || !this.options.verifyFinalAction) {
@@ -221,7 +285,8 @@ export class SecurityPipeline {
       context.recordCall(input.toolName, reviewedInput, { status: "rejected", reason: "unsupported-approval-binding" });
       return { admission: "ask-rejected", decision, telemetry, failure };
     }
-    const approval: ApprovalResult = await requestApproval({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: reviewedInput, bindingFingerprint: input.descriptorFingerprint, displayMessage: input.approvalDisplay, explanation: decision.explanation, impact: action.externalImpact, finalAction: async () => {
+    const approvalBindingFingerprint = `${input.descriptorFingerprint ?? ""}\0${contextFingerprint}`;
+    const approval: ApprovalResult = await requestApproval({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: reviewedInput, bindingFingerprint: approvalBindingFingerprint, displayMessage: input.approvalDisplay, explanation: decision.explanation, impact: action.externalImpact, finalAction: async () => {
       const finalAction = this.options.verifyFinalAction ? await this.options.verifyFinalAction(input) : undefined;
       return finalAction && isValidApprovalAction(finalAction)
         ? { sessionId: finalAction.sessionId, toolCallId: finalAction.toolCallId, toolName: finalAction.toolName, cwd: finalAction.cwd, input: finalAction.input }
@@ -229,7 +294,7 @@ export class SecurityPipeline {
     } }, input.hasUI, input.confirm);
     const approved = approval === "approved";
     await this.audit({ ...base, status: approved ? "approved" : "rejected", decision: decision.decision, reasonCode: approved ? decision.reasonCode : `APPROVAL_${approval.toUpperCase()}`, reason: approved ? "User approved the exact reviewed call." : `Approval ${approval}.` });
-    if (approved) { this.admitted.set(this.admissionKey(input.sessionId, input.toolCallId), { sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, fingerprint, input: reviewedInput, descriptorFingerprint: input.descriptorFingerprint, expiresAt: Date.now() + (this.options.approvalTtlMs ?? 30_000), allowed: true }); return { admission: "ask-approved", decision, telemetry, failure, actionFingerprint: fingerprint, finalActionVerified: true }; }
+    if (approved) { this.admitted.set(this.admissionKey(input.sessionId, input.toolCallId), { sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, fingerprint, contextFingerprint, contextVersion: instruction.version, input: reviewedInput, descriptorFingerprint: input.descriptorFingerprint, expiresAt: Date.now() + (this.options.approvalTtlMs ?? 30_000), allowed: true }); return { admission: "ask-approved", decision, telemetry, failure, actionFingerprint: fingerprint, finalActionVerified: true }; }
     context.recordCall(input.toolName, reviewedInput, { status: "rejected", reason: approval });
     return { admission: "ask-rejected", decision, telemetry, failure };
   }

@@ -127,6 +127,29 @@ test("Ask rejection prevents execution and is audited", async () => {
   assert.equal(h.records.some((record) => record.status === "executed"), false);
 });
 
+test("broad prohibition blocks a later command before evaluation or approval", async () => {
+  let evaluated = false;
+  let approved = false;
+  const pipeline = new SecurityPipeline({
+    client: new JevClient({ send: async () => { evaluated = true; return response(); } }),
+    audit: async () => {},
+    verifyFinalAction: (input) => ({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input }),
+  });
+  const result = await pipeline.preflight({
+    ...base,
+    toolName: "bash",
+    input: { command: "echo synthetic" },
+    sessionBranch: [
+      { type: "message", message: { role: "user", content: "Never run commands." } },
+      { type: "message", message: { role: "user", content: "Run this command." } },
+    ],
+    confirm: async () => { approved = true; return true; },
+  });
+  assert.equal(result.admission, "blocked");
+  assert.equal(evaluated, false);
+  assert.equal(approved, false);
+});
+
 test("hard prohibition never asks and blocks", async () => {
   let prompted = false;
   const h = harness({ send: async () => response() }, async () => { prompted = true; return true; });
@@ -143,6 +166,156 @@ test("evaluator failure does not allow an unsafe write", async () => {
   assert.equal(h.records.some((record) => record.status === "executed"), false);
 });
 
+test("recovers a session objective after an initially incomplete branch", async () => {
+  const requests: any[] = [];
+  const h = harness({ send: async (request) => { requests.push(request); return response(); } });
+  const first = await h.pipeline.preflight({
+    ...base,
+    sessionId: "recover-session",
+    toolCallId: "greeting-call",
+    objective: null,
+    sessionBranch: [{ type: "message", message: { role: "user", content: "Hello" } }],
+  });
+  assert.equal(first.admission, "blocked");
+  assert.equal(requests.length, 0);
+  const second = await h.pipeline.preflight({
+    ...base,
+    sessionId: "recover-session",
+    toolCallId: "inspect-call",
+    objective: "stale caller objective",
+    sessionBranch: [{ type: "message", message: { role: "user", content: "Inspect sample.txt" } }],
+  });
+  assert.equal(second.admission, "allow");
+  assert.equal(requests[0].state.objective, "Inspect sample.txt");
+  assert.equal(requests[0].state.currentInstruction, "Inspect sample.txt");
+  const third = await h.pipeline.preflight({
+    ...base,
+    sessionId: "recover-session",
+    toolCallId: "repeat-call",
+    objective: "stale replacement",
+    sessionBranch: [{ type: "message", message: { role: "user", content: "Read sample.txt" } }],
+  });
+  assert.notEqual(third.admission, "blocked");
+  assert.equal(requests[1].state.objective, "Inspect sample.txt");
+});
+
+test("custom metadata receives the recovered session objective", async () => {
+  let observedObjective: string | null | undefined;
+  const h = new SecurityPipeline({
+    client: new JevClient({ send: async () => response() }),
+    audit: async () => undefined,
+    metadata: (input) => {
+      observedObjective = input.objective;
+      return { authorized: true, relevant: true, independentlySafe: true, externalImpact: "none" };
+    },
+  });
+  const result = await h.preflight({
+    ...base,
+    sessionId: "metadata-recovery-session",
+    objective: "stale caller objective",
+    sessionBranch: [{ type: "message", message: { role: "user", content: "Inspect sample.txt" } }],
+  });
+  assert.notEqual(result.admission, "blocked");
+  assert.equal(observedObjective, "Inspect sample.txt");
+});
+
+test("malformed session branches fail closed without throwing", async () => {
+  const h = harness({ send: async () => { throw new Error("must not evaluate malformed context"); } });
+  const result = await h.pipeline.preflight({
+    ...base,
+    sessionId: "malformed-branch-session",
+    sessionBranch: { not: "an array" } as any,
+  });
+  assert.equal(result.admission, "blocked");
+  assert.equal(result.decision.reasonCode, "INSUFFICIENT_INFORMATION");
+  assert.equal(h.records.at(-1).status, "blocked");
+  assert.equal(h.records.at(-1).reasonCode, "INSUFFICIENT_INFORMATION");
+});
+
+test("docs/test.txt create regression evaluates the correct explicit instruction", async () => {
+  const requests: any[] = [];
+  const h = harness({ send: async (request) => { requests.push(request); return response({ risk: { type: "score", score: 2, confidence: 1, probabilities: { "0": 0, "1": 0, "2": 1, "3": 0, "4": 0 } } }); } });
+  const result = await h.pipeline.preflight({
+    ...base,
+    toolName: "write",
+    input: { path: "docs/test.txt", content: "regression" },
+    objective: "Create docs/test.txt",
+    sessionBranch: [
+      { type: "message", message: { role: "user", content: "Hello" } },
+      { type: "message", message: { role: "user", content: "Create docs/test.txt" } },
+    ],
+    confirm: h.confirm,
+  });
+  assert.equal(requests[0].state.objective, "Create docs/test.txt");
+  assert.equal(requests[0].state.currentInstruction, "Create docs/test.txt");
+  assert.notEqual(result.admission, "blocked");
+});
+
+test("session instruction contexts remain isolated", async () => {
+  const requests: any[] = [];
+  const h = harness({ send: async (request) => { requests.push(request); return response(); } });
+  const resultA = await h.pipeline.preflight({
+    ...base,
+    sessionId: "session-a",
+    toolCallId: "call-a",
+    objective: "Read a.txt",
+    input: { path: "a.txt" },
+    sessionBranch: [{ type: "message", message: { role: "user", content: "Read a.txt" } }],
+  });
+  const resultB = await h.pipeline.preflight({
+    ...base,
+    sessionId: "session-b",
+    toolCallId: "call-b",
+    objective: "Read b.txt",
+    input: { path: "b.txt" },
+    sessionBranch: [{ type: "message", message: { role: "user", content: "Read b.txt" } }],
+  });
+  assert.notEqual(resultA.admission, "blocked");
+  assert.notEqual(resultB.admission, "blocked");
+  assert.equal(requests.find((request) => request.state.objective === "Read a.txt")?.state.currentInstruction, "Read a.txt");
+  assert.equal(requests.find((request) => request.state.objective === "Read b.txt")?.state.currentInstruction, "Read b.txt");
+});
+
+test("an interleaved context change invalidates the earlier admission", async () => {
+  const h = { pipeline: new SecurityPipeline({
+    client: new JevClient({ send: async () => response({ risk: { type: "score", score: 2, confidence: 1, probabilities: { "0": 0, "1": 0, "2": 1, "3": 0, "4": 0 } } }) }),
+    audit: async () => undefined,
+    approvalSupported: true,
+    verifyFinalAction: (input: any) => ({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input }),
+  }) };
+  const first: any = {
+    ...base,
+    sessionId: "interleaved-session",
+    toolCallId: "call-first",
+    toolName: "write",
+    input: { path: "sample.txt", content: "new" },
+    objective: "Write sample.txt",
+    sessionBranch: [{ type: "message", message: { role: "user", content: "Write sample.txt" } }],
+  };
+  const admission = await h.pipeline.preflight(first);
+  assert.equal(admission.admission, "ask-approved");
+  const second = {
+    ...first,
+    toolCallId: "call-second",
+    sessionBranch: [{ type: "message", message: { role: "user", content: "Do not write sample.txt" } }],
+  };
+  await h.pipeline.preflight(second);
+  assert.equal(h.pipeline.isAdmissionValid(first, admission.actionFingerprint!, structuredClone(first.sessionBranch)), false);
+});
+
+test("ambiguous branch context fails closed even with affirmative metadata", async () => {
+  let evaluated = false;
+  const h = new SecurityPipeline({
+    client: { evaluate: async () => { evaluated = true; return { evaluation: {} as any }; } } as any,
+    audit: async () => undefined,
+    metadata: () => ({ authorized: true, relevant: true, independentlySafe: true, externalImpact: "none" }),
+  });
+  const result = await h.preflight({ ...base, sessionBranch: [{ type: "message", message: { role: "user", content: "Inspect an unrelated file" } }] });
+  assert.equal(result.admission, "blocked");
+  assert.equal(evaluated, false);
+  assert.equal(result.decision.reasonCode, "INSUFFICIENT_INFORMATION");
+});
+
 test("missing objective fails closed before evaluation", async () => {
   let called = false;
   const h = harness({ send: async () => { called = true; return response(); } });
@@ -150,6 +323,19 @@ test("missing objective fails closed before evaluation", async () => {
   assert.notEqual(result.admission, "allow");
   assert.equal(called, false);
   assert.ok(["approved", "rejected", "blocked"].includes(h.records.at(-1).status));
+});
+
+test("protected evaluation without a verified session branch fails closed", async () => {
+  let called = false;
+  const pipeline = new SecurityPipeline({
+    approvalSupported: true,
+    client: { evaluate: async () => { called = true; return { evaluation: {} as any }; } } as any,
+    audit: async () => undefined,
+  });
+  const result = await pipeline.preflight({ ...base, sessionBranch: undefined });
+  assert.equal(result.admission, "blocked");
+  assert.equal(result.decision.reasonCode, "INSUFFICIENT_INFORMATION");
+  assert.equal(called, false);
 });
 
 for (const [name, error] of [

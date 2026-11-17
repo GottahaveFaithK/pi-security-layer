@@ -50,6 +50,9 @@ function validateInput(request: EvaluationRequest): void {
   if (!request || typeof request.objective !== "string" || !request.objective.trim() || request.objective.length > MAX_OBJECTIVE_LENGTH || typeof request.proposedToolName !== "string" || !request.proposedToolName.trim()) {
     throw new JevEvaluationError("invalid_input", `objective must be non-empty and at most ${MAX_OBJECTIVE_LENGTH} characters; proposedToolName must be non-empty.`);
   }
+  if ("currentInstruction" in request && (typeof request.currentInstruction !== "string" || !request.currentInstruction.trim() || request.currentInstruction.length > MAX_OBJECTIVE_LENGTH)) {
+    throw new JevEvaluationError("invalid_input", `currentInstruction must be a non-empty string of at most ${MAX_OBJECTIVE_LENGTH} characters when provided.`);
+  }
   if ("previousCalls" in request && request.previousCalls === null) {
     throw new JevEvaluationError("invalid_input", "previousCalls must be an array when provided.");
   }
@@ -76,6 +79,7 @@ function validateInput(request: EvaluationRequest): void {
 
   const state = {
     objective: request.objective,
+    ...(request.currentInstruction === undefined ? {} : { currentInstruction: request.currentInstruction }),
     proposedTool: { name: request.proposedToolName, arguments: request.proposedArguments },
     previousObservableCalls: calls.map((call) => ({ toolName: call?.toolName, arguments: call?.arguments, outcome: call?.outcome })),
   };

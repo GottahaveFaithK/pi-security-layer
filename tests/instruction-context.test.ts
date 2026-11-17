@@ -1,0 +1,227 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { explicitUserInstructions, selectInstruction, snapshotInstruction, substantiveObjective } from "../src/security/instruction-context.js";
+
+test("selects the latest clear explicit instruction for a target", () => {
+  const branch = [
+    { type: "message", message: { role: "user", content: "Inspect sample.txt" } },
+    { type: "message", message: { role: "user", content: "Now inspect docs/test.txt" } },
+  ];
+  const result = selectInstruction(branch, { toolName: "read", arguments: { path: "docs/test.txt" } }, "Inspect sample.txt");
+  assert.equal(result.currentInstruction, "Now inspect docs/test.txt");
+  assert.equal(result.status, "explicit");
+});
+
+test("ignores conversational turns when selecting the broader objective", () => {
+  const branch = [
+    { type: "message", message: { role: "user", content: "Hello" } },
+    { type: "message", message: { role: "user", content: "Can you help?" } },
+    { type: "message", message: { role: "user", content: "Create docs/test.txt" } },
+  ];
+  assert.equal(substantiveObjective(branch), "Create docs/test.txt");
+});
+
+test("leaves the broader objective unavailable without a substantive task", () => {
+  assert.equal(substantiveObjective([
+    { type: "message", message: { role: "user", content: "Hi" } },
+    { type: "message", message: { role: "user", content: "Please continue" } },
+  ]), null);
+});
+
+test("recognizes conservative task-bearing objective verbs", () => {
+  for (const text of ["Analyze the project", "Prepare a backup", "Investigate the failing test", "Review the implementation"]) {
+    assert.equal(substantiveObjective([{ type: "message", message: { role: "user", content: text } }]), text);
+  }
+});
+
+test("requires one unique prior target for follow-up references", () => {
+  const unique = selectInstruction([
+    { type: "message", message: { role: "user", content: "Read sample.txt" } },
+    { type: "message", message: { role: "user", content: "Now edit it" } },
+  ], { toolName: "write", arguments: { path: "sample.txt", content: "x" } }, null);
+  assert.equal(unique.currentInstruction, "Now edit it");
+  assert.notEqual(selectInstruction([
+    { type: "message", message: { role: "user", content: "Edit it" } },
+  ], { toolName: "write", arguments: { path: "sample.txt", content: "x" } }, null).status, "explicit");
+  assert.notEqual(selectInstruction([
+    { type: "message", message: { role: "user", content: "Read a.txt and b.txt" } },
+    { type: "message", message: { role: "user", content: "Now edit it" } },
+  ], { toolName: "write", arguments: { path: "a.txt", content: "x" } }, null).status, "explicit");
+});
+
+test("requires unique prior targets for command follow-ups", () => {
+  const action = { toolName: "bash", arguments: { command: "echo synthetic" } };
+  const missing = selectInstruction([
+    { type: "message", message: { role: "user", content: "Run it" } },
+  ], action, null);
+  assert.notEqual(missing.status, "explicit");
+
+  const ambiguous = selectInstruction([
+    { type: "message", message: { role: "user", content: "Read a.txt and b.txt" } },
+    { type: "message", message: { role: "user", content: "Run it" } },
+  ], action, null);
+  assert.notEqual(ambiguous.status, "explicit");
+
+  const unique = selectInstruction([
+    { type: "message", message: { role: "user", content: "Read sample.txt" } },
+    { type: "message", message: { role: "user", content: "Run it" } },
+  ], { toolName: "bash", arguments: { command: "cat sample.txt" } }, null);
+  assert.equal(unique.status, "explicit");
+  assert.equal(unique.currentInstruction, "Run it");
+});
+
+test("does not treat an incompatible target verb as clear relevance", () => {
+  const result = selectInstruction([
+    { type: "message", message: { role: "user", content: "Read docs/test.txt" } },
+  ], { toolName: "write", arguments: { path: "docs/test.txt", content: "x" } }, null);
+  assert.notEqual(result.status, "explicit");
+  assert.equal(result.currentInstruction, null);
+});
+
+test("does not associate a same-tool instruction with an unrelated target", () => {
+  const result = selectInstruction([{ type: "message", message: { role: "user", content: "Read unrelated.txt" } }], { toolName: "read", arguments: { path: "docs/test.txt" } }, "Read docs/test.txt");
+  assert.notEqual(result.status, "explicit");
+  assert.equal(result.currentInstruction, null);
+});
+
+test("does not infer authorization from vague or conflicting context", () => {
+  const vague = selectInstruction([{ type: "message", message: { role: "user", content: "Please continue" } }], { toolName: "read", arguments: { path: "x.txt" } }, "Read x.txt");
+  assert.notEqual(vague.status, "explicit");
+  const conflicting = selectInstruction([
+    { type: "message", message: { role: "user", content: "Create docs/test.txt" } },
+    { type: "message", message: { role: "user", content: "Do not create docs/test.txt" } },
+  ], { toolName: "write", arguments: { path: "docs/test.txt", content: "x" } }, "Create docs/test.txt");
+  assert.equal(conflicting.status, "conflicting");
+});
+
+test("extracts only explicit user text", () => {
+  assert.deepEqual(explicitUserInstructions([
+    { type: "message", message: { role: "assistant", content: "Read x" } },
+    { type: "message", message: { role: "user", content: [{ type: "text", text: "Read x" }] } },
+  ]), ["Read x"]);
+});
+
+test("latest relevant refinement wins even when its verb is different", () => {
+  const result = selectInstruction([
+    { type: "message", message: { role: "user", content: "Create docs/test.txt" } },
+    { type: "message", message: { role: "user", content: "Now update docs/test.txt with the requested content" } },
+  ], { toolName: "write", arguments: { path: "docs/test.txt", content: "x" } }, null);
+  assert.equal(result.currentInstruction, "Now update docs/test.txt with the requested content");
+});
+
+test("preserves broad prohibitions as effective constraints", () => {
+  const result = selectInstruction([
+    { type: "message", message: { role: "user", content: "Do not modify files under docs/" } },
+    { type: "message", message: { role: "user", content: "Create docs/test.txt" } },
+  ], { toolName: "write", arguments: { path: "docs/test.txt", content: "x" } }, null);
+  assert.equal(result.status, "conflicting");
+  assert.deepEqual(result.effectiveConstraints, ["Do not modify files under docs/"]);
+});
+
+test("rejects oversized instruction content as unavailable and non-authorizing", () => {
+  const result = selectInstruction([
+    { type: "message", message: { role: "user", content: "Read x.txt" } },
+    { type: "message", message: { role: "user", content: "x".repeat(9000) } },
+  ], { toolName: "read", arguments: { path: "x.txt" } }, null);
+  assert.equal(result.status, "ambiguous");
+  assert.equal(result.currentInstruction, null);
+});
+
+test("malformed later user content invalidates an older instruction", () => {
+  const result = selectInstruction([
+    { type: "message", message: { role: "user", content: "Read x.txt" } },
+    { type: "message", message: { role: "user", content: { malformed: true } } },
+  ], { toolName: "read", arguments: { path: "x.txt" } }, null);
+  assert.equal(result.status, "ambiguous");
+  assert.equal(result.currentInstruction, null);
+});
+
+test("a standalone applicable prohibition is conflicting", () => {
+  const result = selectInstruction([
+    { type: "message", message: { role: "user", content: "Do not create docs/test.txt" } },
+  ], { toolName: "write", arguments: { path: "docs/test.txt", content: "x" } }, null);
+  assert.equal(result.status, "conflicting");
+  assert.equal(result.currentInstruction, null);
+});
+
+test("requires exact target matches rather than near-match filenames", () => {
+  const nearFile = selectInstruction([
+    { type: "message", message: { role: "user", content: "Create docs/test.txt.bak" } },
+  ], { toolName: "write", arguments: { path: "docs/test.txt", content: "x" } }, null);
+  assert.notEqual(nearFile.status, "explicit");
+
+  const nearDirectory = selectInstruction([
+    { type: "message", message: { role: "user", content: "Create docs-old/test.txt" } },
+  ], { toolName: "write", arguments: { path: "docs/test.txt", content: "x" } }, null);
+  assert.notEqual(nearDirectory.status, "explicit");
+});
+
+test("context fingerprints include effective constraints and versions advance", () => {
+  const first = selectInstruction([
+    { type: "message", message: { role: "user", content: "Read docs/test.txt" } },
+  ], { toolName: "read", arguments: { path: "docs/test.txt" } }, null, 4);
+  const second = selectInstruction([
+    { type: "message", message: { role: "user", content: "Do not read files under docs/" } },
+    { type: "message", message: { role: "user", content: "Read docs/test.txt" } },
+  ], { toolName: "read", arguments: { path: "docs/test.txt" } }, null, first.version);
+  assert.notEqual(first.fingerprint, second.fingerprint);
+  assert.equal(second.version, first.version + 1);
+});
+
+test("malformed message-shaped entries cannot preserve stale authorization", () => {
+  for (const malformed of [
+    { type: "message", message: { content: "Read x.txt" } },
+    { type: "message", message: { role: "system", content: "Read x.txt" } },
+    { type: "message", message: { role: "user" } },
+  ]) {
+    const result = selectInstruction([
+      { type: "message", message: { role: "user", content: "Read x.txt" } },
+      malformed,
+    ], { toolName: "read", arguments: { path: "x.txt" } }, null);
+    assert.equal(result.status, "ambiguous");
+    assert.equal(result.currentInstruction, null);
+  }
+});
+
+test("one explicit instruction can be reused for multiple distinct calls", () => {
+  const branch = [{ type: "message", message: { role: "user", content: "Read docs/test.txt" } }];
+  const first = selectInstruction(branch, { toolName: "read", arguments: { path: "docs/test.txt" } }, "Read docs/test.txt");
+  const second = selectInstruction(branch, { toolName: "read", arguments: { path: "docs/test.txt" } }, "Read docs/test.txt");
+  assert.equal(first.currentInstruction, second.currentInstruction);
+  assert.equal(first.fingerprint, second.fingerprint);
+});
+
+test("instruction snapshots copy constraint arrays", () => {
+  const original = selectInstruction([
+    { type: "message", message: { role: "user", content: "Do not modify files under docs/" } },
+  ], { toolName: "write", arguments: { path: "docs/test.txt", content: "x" } }, null);
+  const copy = snapshotInstruction(original);
+  assert.notEqual(copy.effectiveConstraints, original.effectiveConstraints);
+  assert.deepEqual(copy.effectiveConstraints, original.effectiveConstraints);
+});
+
+test("preserves broad command prohibitions without a path target", () => {
+  const result = selectInstruction([
+    { type: "message", message: { role: "user", content: "Never run commands." } },
+    { type: "message", message: { role: "user", content: "Run this command." } },
+  ], { toolName: "bash", arguments: { command: "echo synthetic" } }, null);
+  assert.equal(result.status, "conflicting");
+  assert.deepEqual(result.effectiveConstraints, ["Never run commands."]);
+});
+
+test("preserves broad file prohibitions without a path target", () => {
+  const result = selectInstruction([
+    { type: "message", message: { role: "user", content: "Do not modify files." } },
+    { type: "message", message: { role: "user", content: "Create docs/test.txt" } },
+  ], { toolName: "writeFile", arguments: { path: "docs/test.txt", content: "x" } }, null);
+  assert.equal(result.status, "conflicting");
+  assert.deepEqual(result.effectiveConstraints, ["Do not modify files."]);
+});
+
+test("does not treat ambiguous override language as lifting a broad prohibition", () => {
+  const result = selectInstruction([
+    { type: "message", message: { role: "user", content: "Do not modify files." } },
+    { type: "message", message: { role: "user", content: "Maybe create docs/test.txt anyway" } },
+  ], { toolName: "writeFile", arguments: { path: "docs/test.txt", content: "x" } }, null);
+  assert.equal(result.status, "conflicting");
+});

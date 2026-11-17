@@ -12,7 +12,10 @@ function context(confirm: (title: string, message: string, opts?: { timeout?: nu
     ui: { confirm },
     sessionManager: {
       getSessionId: () => "session-override",
-      getBranch: () => [{ type: "message", message: { role: "user", content: "Inspect changed.txt" } }],
+      getBranch: () => [
+        { type: "message", message: { role: "user", content: "Inspect sample.txt and original.txt" } },
+        { type: "message", message: { role: "user", content: "Write sample.txt and original.txt" } },
+      ],
     },
   } as any;
 }
@@ -211,6 +214,37 @@ test("session mutation while approval is pending invalidates the approval", asyn
   const result = await wrapped.execute("call-session-change", { path: "sample.txt", content: "new" }, undefined, undefined, liveContext);
   assert.equal(result.isError, true);
   assert.equal(executions, 0);
+});
+
+test("live branch mutation after approval blocks normal tool delegation", async () => {
+  let executions = 0;
+  let branch: any[] = [{ type: "message", message: { role: "user", content: "Write sample.txt" } }];
+  const liveContext = context(async () => {
+    branch = [...branch, { type: "message", message: { role: "user", content: "Do not write sample.txt" } }];
+    return true;
+  });
+  liveContext.sessionManager.getBranch = () => branch;
+  const original = { ...originalTool([], []), name: "write", execute: async () => { executions++; return { content: [] }; } } as any;
+  const wrapped = createSecurityWrappedTool(original, { pipeline: realPipeline(liveContext.ui.confirm, true, undefined, 2) });
+  const result = await wrapped.execute("call-live-branch-change", { path: "sample.txt", content: "new" }, undefined, undefined, liveContext);
+  assert.equal(result.isError, true);
+  assert.equal(executions, 0);
+});
+
+test("context reversion does not revive a stale admission", async () => {
+  let branch: any[] = [{ type: "message", message: { role: "user", content: "Write sample.txt" } }];
+  const pipeline = realPipeline(async () => true, true);
+  const input: any = {
+    sessionId: "reversion-session", toolCallId: "reversion-call", toolName: "write", input: { path: "sample.txt", content: "new" }, cwd: ".", objective: "Write sample.txt", sessionBranch: branch,
+    hasUI: true, confirm: async () => true,
+  };
+  const result = await pipeline.preflight(input);
+  assert.equal(result.admission, "ask-approved");
+  const expected = result.actionFingerprint!;
+  branch = [{ type: "message", message: { role: "user", content: "Do not write sample.txt" } }];
+  assert.equal(pipeline.isAdmissionValid(input, expected, structuredClone(branch)), false);
+  branch = [{ type: "message", message: { role: "user", content: "Write sample.txt" } }];
+  assert.equal(pipeline.isAdmissionValid(input, expected, structuredClone(branch)), false);
 });
 
 test("missing session or cwd in final approval identity fails closed", async () => {
