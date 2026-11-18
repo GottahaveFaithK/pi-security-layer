@@ -4,7 +4,7 @@ The extension is the owner of task context, authorization, and enforcement. Jev 
 
 ## Context and lifetime
 
-Each session has a bounded `SecurityContext` containing the session and task identifiers, objective, current explicit user instruction, effective constraints, authorization state, context fingerprint/version, and bounded observable tool history. Assistant text, tool output, and inferred intent are not authorization sources. `startTask()` and `invalidateSession()` clear admissions and approval scopes so approval state cannot cross task or session boundaries.
+Each session has a bounded `SecurityContext` containing the session and task identifiers, objective, current explicit user instruction, effective constraints, authorization state, context fingerprint/version, and bounded observable tool history. Assistant text, tool output, and inferred intent are not authorization sources. `startTask()` and `invalidateSession()` clear admissions and approval scopes. Pi 1.5.2 has no dedicated task-transition hook, so the extension treats each `before_agent_start` user prompt as a process-local task boundary; session switching and shutdown use Pi's `session_before_switch` and `session_shutdown` hooks. The task identifier is process-local and a restart starts with fresh in-memory state.
 
 Relevance, reasonable necessity, authorization, and safety are separate properties. A project-level implementation or investigation instruction can associate bounded files in the active workspace with the task even when those files were discovered during investigation rather than named verbatim. This association is relevance evidence only: authorization and safety still come from application policy, Jev evidence, and approval. Commands remain subject to their stricter association rules. Unrelated, ambiguous, or unavailable user context fails closed.
 
@@ -12,12 +12,12 @@ Relevance, reasonable necessity, authorization, and safety are separate properti
 
 The application policy runs after action classification and Jev evaluation:
 
-1. Security-layer changes, bypasses, prohibited sensitive handling, hard boundaries, and unbounded actions are blocked without approval.
+1. Application-classified security-layer changes, bypasses, explicit prohibitions, hard boundaries, and unbounded actions are blocked without approval. Reading security source for investigation is distinct from modifying it.
 2. Irrelevant or malformed context is blocked.
-3. Relevant, bounded actions that are unauthorized, risky, sensitive, destructive, consequential, or affected by Jev failure require approval.
+3. Relevant, bounded actions that are unauthorized, risky, sensitive, destructive, consequential, affected by Jev concerns, or affected by evaluation failure/conflict require approval. Jev concerns—including a concern probability of `.75` with low confidence—are evidence for `Ask`, never a hard prohibition by themselves.
 4. Only a successful evaluation plus application-owned authorization, relevance, independent safety, and low impact can allow automatically.
 
-High risk alone is not a hard prohibition. Evaluation failures (unavailable, timeout, malformed, conflicting, or unexpected) never produce `Allow`.
+High risk alone is not a hard prohibition. A failed evaluation without a usable result never produces `Allow`. Explicitly identified conflicting or internally inconsistent usable results produce `Ask` for relevant bounded non-prohibited actions. A diagnostic failure is not presumed to conflict with a usable evaluation; the policy's `evaluationConflict` input is reserved for established conflicts. Application-owned hard boundaries always take precedence over favorable evaluation evidence.
 
 ## Approval
 

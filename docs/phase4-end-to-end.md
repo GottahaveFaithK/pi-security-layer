@@ -10,7 +10,7 @@ Bash constructs a deeply frozen execution descriptor containing session and call
 
 - **Automatically allowed:** no arbitrary Bash command is independently safe. The normal dynamic Bash profile is consequential and requires evaluation and exact approval.
 - **Approved interactively:** commands for which Jev and the deterministic policy produce an admissible Ask path, with the descriptor bound to the session, call, and one approval.
-- **Always blocked:** security-layer modification or bypass, policy Block, evaluator failure/malformed output, missing UI, expired/replayed/mismatched approval, unavailable controlled shell, cancellation/timeout before spawn, and any failed final security check.
+- **Always blocked:** application-classified security-layer modification or bypass, policy Block, missing UI, expired/replayed/mismatched approval, unavailable controlled shell, cancellation/timeout before spawn, and any failed final security check. Evaluator failure/malformed output on a relevant bounded non-prohibited action requires approval; it does not automatically authorize execution.
 
 The approval display includes all descriptor fields: version, identity, cwd, executable, exact flags and command, timeout, absolute and effective deadlines, cancellation, process-tree and process-control configuration, environment names (values explicitly marked redacted), and fingerprint. Commands and secrets are not written to audit records.
 

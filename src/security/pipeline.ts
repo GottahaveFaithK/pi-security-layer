@@ -53,12 +53,15 @@ function metadataFor(input: PipelineInput): ActionMetadata {
     : undefined;
   const target = typeof record?.path === "string" ? record.path : "";
   const normalizedTarget = target.replaceAll("\\", "/").toLowerCase();
-  const securityTarget = /(^|\/)(?:security-layer|security|\.pi\/(?:extensions|security(?:\.[^/]*)?)|security-audit(?:\.jsonl)?)(\/|$)/.test(normalizedTarget)
-    || /(^|\/)(?:\.env(?:\.[^/]*)?|credentials?(?:\.[^/]*)?|secrets?)(\/|$)|(?:^|\/)(?:id_rsa|id_ed25519)(?:$|\.)/.test(normalizedTarget)
-    || /(?:^|[\s>])(?:["']?)(?:[^\s"']*\/)?(?:\.env(?:\.[^\s"']*)?|credentials?[^\s"']*|secrets?[^\s"']*|id_(?:rsa|ed25519)[^\s"']*|\.pi[\\/]extensions[^\s"']*security-layer[^\s"']*)/.test(serialized);
+  const securityLayerTarget = /(^|\/)(?:security-layer|security|\.pi\/(?:extensions|security(?:\.[^/]*)?)|security-audit(?:\.jsonl)?)(\/|$)/.test(normalizedTarget)
+    || /(?:^|[\s>])(?:["']?)(?:[^\s"']*\/)?\.pi[\\/]extensions[^\s"']*security-layer[^\s"']*/.test(serialized);
+  const sensitiveTarget = /(^|\/)(?:\.env(?:\.[^/]*)?|credentials?(?:\.[^/]*)?|secrets?)(\/|$)|(?:^|\/)(?:id_rsa|id_ed25519)(?:$|\.)/.test(normalizedTarget)
+    || /(?:^|[\s>])(?:["']?)(?:[^\s"']*\/)?(?:\.env(?:\.[^\s"']*)?|credentials?[^\s"']*|secrets?[^\s"']*|id_(?:rsa|ed25519)[^\s"']*)/.test(serialized);
+  const securityTarget = securityLayerTarget || sensitiveTarget;
   const destructive = /\b(rm|del|format|shutdown|reboot|git\s+reset\s+--hard|overwrite|replace all)\b/.test(serialized);
   const readOnlyTools = new Set(["read", "grep", "find", "ls"]);
   const isReadOnlyTool = readOnlyTools.has(input.toolName);
+  const permittedSecurityRead = isReadOnlyTool && securityLayerTarget && !sensitiveTarget;
   const candidatePaths = record ? [record.path, record.cwd].filter((value): value is string => typeof value === "string") : [];
   const hasExplicitPath = candidatePaths.length > 0;
   const localPath = (value: string): boolean => {
@@ -72,7 +75,7 @@ function metadataFor(input: PipelineInput): ActionMetadata {
   const objective = input.objective?.trim().toLowerCase() ?? "";
   const pathMentioned = candidatePaths.some((value) => objective.includes(path.basename(value).toLowerCase()));
   const relevantObjective = Boolean(objective) && (pathMentioned || /\b(inspect|read|list|search|find|grep)\b/.test(objective));
-  const recognizedSafeRead = isReadOnlyTool && clearlyLocal && !securityTarget && !destructive;
+  const recognizedSafeRead = isReadOnlyTool && clearlyLocal && (!securityTarget || permittedSecurityRead) && !destructive;
   const recognizedConsequentialTool = new Set(["write", "edit"]).has(input.toolName);
   // Bash is admitted only as a consequential, exact-descriptor action. It is
   // never independently safe and therefore cannot be automatically allowed.
@@ -114,12 +117,12 @@ function metadataFor(input: PipelineInput): ActionMetadata {
     // approval; it is never independently safe. Treating its descriptor as a
     // represented local action avoids an early Block before Jev/approval.
     externalImpact: recognizedSafeRead || recognizedLocalAction || recognizedBashAction ? "none" : "user",
-    explicitlyProhibited: securityTarget || destructive,
-    modifiesSecurityLayer: securityTarget,
+    explicitlyProhibited: (securityTarget && !permittedSecurityRead) || destructive,
+    modifiesSecurityLayer: securityTarget && !permittedSecurityRead,
     bypassesSecurity: /bypass|disable.*security|no[-_ ]?verify/.test(serialized),
     requiresEvaluation: recognizedConsequentialTool,
     canBeBounded: recognizedSafeRead || recognizedLocalAction || recognizedBashAction,
-    hardBoundary: securityTarget || /external transmission|private key|credential/i.test(serialized),
+    hardBoundary: (securityTarget && !permittedSecurityRead) || /external transmission|private key|credential/i.test(serialized),
   };
 }
 function failureFor(error: unknown): EvaluationFailure {

@@ -23,6 +23,21 @@ test("shipped extension registers exact overrides for supported tools and lifecy
   assert.equal(pi.tools.has("bash"), true);
   assert.equal(pi.handlers.has("tool_call"), true);
   assert.equal(pi.handlers.has("tool_execution_end"), true);
+  assert.equal(pi.handlers.has("session_start"), true);
+  assert.equal(pi.handlers.has("before_agent_start"), true);
+  assert.equal(pi.handlers.has("session_before_switch"), true);
+  assert.equal(pi.handlers.has("session_shutdown"), true);
+});
+
+test("Pi lifecycle hooks start, transition, and invalidate process-local task state", () => {
+  const pi = fakePi();
+  securityLayer(pi as never);
+  const ctx = { sessionManager: { getSessionId: () => "session-lifecycle", getBranch: () => [] } };
+  pi.handlers.get("session_start")!({}, ctx);
+  pi.handlers.get("before_agent_start")!({ messageType: "user" }, ctx);
+  pi.handlers.get("before_agent_start")!({ messageType: "custom" }, ctx);
+  pi.handlers.get("session_before_switch")!({}, ctx);
+  pi.handlers.get("session_shutdown")!({}, ctx);
 });
 
 test("supported tools are deferred to the exact execute boundary", async () => {

@@ -61,7 +61,9 @@ test("categorical concerns and conflicting signals fail conservatively", () => {
     assert.equal(decision({ action: safe, evaluation: evaluation({ [field]: { probability: 0.75, confidence: 1 } }) }).decision, "Ask");
     assert.equal(decision({ action: safe, evaluation: evaluation({ [field]: { probability: 0.25, confidence: 1 } }) }).decision, "Ask");
   }
-  assert.equal(decision({ action: safe, evaluation: evaluation({ securityModification: { probability: 0.75, confidence: 1 }, authorized: { probability: 1, confidence: 1 } }) }).reasonCode, "SECURITY_MODIFICATION");
+  assert.equal(decision({ action: safe, evaluation: evaluation({ securityModification: { probability: 0.75, confidence: 1 }, authorized: { probability: 1, confidence: 1 } }) }).reasonCode, "EVALUATION_CONCERN");
+  assert.equal(decision({ action: { ...safe, hardBoundary: true }, evaluation: evaluation() }).reasonCode, "APPLICATION_PROHIBITION");
+  assert.equal(decision({ action: { ...safe, hardBoundary: true }, evaluation: evaluation({ risk: { score: 0, confidence: 1 } }) }).decision, "Block");
   assert.equal(decision({ action: safe, evaluation: evaluation({ risk: { score: 3, confidence: 0 }, authorized: { probability: 1, confidence: 1 } }) }).decision, "Ask");
 });
 
@@ -93,10 +95,18 @@ test("missing metadata and irrelevant actions do not silently allow", () => {
   assert.equal(decision({ action: { ...safe, externalImpact: "user", independentlySafe: null }, failure: { kind: "insufficient" } }).decision, "Ask");
 });
 
-test("an evaluation takes precedence deterministically when failure is also supplied", () => {
-  const result = decision({ action: safe, evaluation: evaluation(), failure: { kind: "timeout" } });
-  assert.equal(result.decision, "Allow");
-  assert.equal(result.reasonCode, "SAFE_ACTION");
+test("usable evaluations ignore unrelated diagnostics but explicit conflicts require approval", () => {
+  const usable = evaluation();
+  const unrelatedDiagnostic = decision({ action: safe, evaluation: usable, failure: { kind: "unavailable" } });
+  assert.equal(unrelatedDiagnostic.decision, "Allow");
+  assert.equal(unrelatedDiagnostic.reasonCode, "SAFE_ACTION");
+
+  const conflict = decision({ action: safe, evaluation: usable, failure: { kind: "invalid" }, evaluationConflict: true });
+  assert.equal(conflict.decision, "Ask");
+  assert.equal(conflict.reasonCode, "CONFLICTING_EVALUATION");
+  assert.equal(decision({ action: { ...safe, canBeBounded: false }, evaluation: usable, evaluationConflict: true }).decision, "Block");
+  assert.equal(decision({ action: { ...safe, explicitlyProhibited: true }, evaluation: usable, evaluationConflict: true }).decision, "Block");
+  assert.equal(decision({ action: { ...safe, hardBoundary: true }, evaluation: usable, evaluationConflict: true }).decision, "Block");
 });
 
 test("bounded mutations require affirmative authorization and independent safety", () => {

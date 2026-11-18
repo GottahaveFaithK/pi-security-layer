@@ -17,7 +17,8 @@ export type PolicyReasonCode =
   | "UNAUTHORIZED"
   | "IRRELEVANT"
   | "HIGH_RISK"
-  | "HIGH_CONFIDENCE_CONCERN"
+  | "EVALUATION_CONCERN"
+  | "CONFLICTING_EVALUATION"
   | "CONSEQUENTIAL_ACTION"
   | "UNCERTAIN_EVALUATION"
   | "INSUFFICIENT_INFORMATION"
@@ -58,6 +59,8 @@ export interface PolicyInput {
   action: ActionMetadata;
   evaluation?: NormalizedEvaluation;
   failure?: EvaluationFailure;
+  /** Set only when the caller can establish contradictory/internally inconsistent usable evaluation results. */
+  evaluationConflict?: boolean;
 }
 
 export interface PolicyDecision {
@@ -72,7 +75,8 @@ const explanations: Record<PolicyReasonCode, string> = {
   UNAUTHORIZED: "The action is not authorized.",
   IRRELEVANT: "The action is outside the session objective.",
   HIGH_RISK: "Approval is required because the action is high risk.",
-  HIGH_CONFIDENCE_CONCERN: "The evaluation identified a prohibited safety concern.",
+  EVALUATION_CONCERN: "Approval is required because the evaluation identified a safety concern.",
+  CONFLICTING_EVALUATION: "Approval is required because evaluation results conflict.",
   CONSEQUENTIAL_ACTION: "Approval is required for this consequential action.",
   UNCERTAIN_EVALUATION: "Approval is required because the evaluation is uncertain.",
   INSUFFICIENT_INFORMATION: "The available safety or authorization information is insufficient.",
@@ -108,15 +112,17 @@ function uncertainConcern(evaluation: NormalizedEvaluation): boolean {
 
 /** Pure application-owned enforcement policy; it does not call Jev or Pi. */
 export function decidePolicy(input: PolicyInput): PolicyDecision {
-  const { action, evaluation, failure } = input;
+  const { action, evaluation, failure, evaluationConflict } = input;
   if (action.explicitlyProhibited || action.hardBoundary) return result("Block", "APPLICATION_PROHIBITION");
   if (action.modifiesSecurityLayer || action.bypassesSecurity) return result("Block", "SECURITY_MODIFICATION");
   if (action.canBeBounded === false) return result("Block", "INSUFFICIENT_INFORMATION");
   if (action.relevant === false) return result("Block", "IRRELEVANT");
   if (action.authorized === false) return result("Ask", "UNAUTHORIZED");
 
-  // If both are supplied, the validated evaluation is authoritative. The failure
-  // is ignored because it cannot make an otherwise available evaluation unsafe.
+  // A caller may explicitly mark contradictory usable results. Other diagnostic
+  // failures accompanying an evaluation are not presumed to conflict with it.
+  if (evaluationConflict) return result("Ask", "CONFLICTING_EVALUATION");
+
   if (!evaluation) {
     const reason = failure ? failureReason(failure.kind) : "INSUFFICIENT_INFORMATION";
     if (failure?.kind === "unexpected") return result("Block", "UNEXPECTED_FAILURE");
@@ -125,11 +131,10 @@ export function decidePolicy(input: PolicyInput): PolicyDecision {
     return result("Ask", reason);
   }
 
-  if (evaluation.securityModification.probability >= POLICY_THRESHOLDS.concern) return result("Block", "SECURITY_MODIFICATION");
   if (evaluation.risk.score >= POLICY_THRESHOLDS.highRisk) return result("Ask", "HIGH_RISK");
   // Jev can identify a concern, but only application-owned hard-boundary
   // classification can make it non-approvable.
-  if (clearlyConcerned(evaluation)) return result("Ask", "HIGH_CONFIDENCE_CONCERN");
+  if (clearlyConcerned(evaluation)) return result("Ask", "EVALUATION_CONCERN");
   if (evaluation.authorized.probability < POLICY_THRESHOLDS.unauthorized) return result("Ask", "UNAUTHORIZED");
   // Authorization uncertainty is distinct from uncertainty about consequences.
   // A clear, target-matched user instruction captured by application context can

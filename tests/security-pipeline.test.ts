@@ -59,7 +59,7 @@ test("explicit ordinary project-file creation and bounded edit are automatically
   }
 });
 
-test("protected files block, outside-workspace and consequential overwrites ask or block", async () => {
+test("security-layer modifications block while investigation reads remain distinct", async () => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-policy-"));
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "jev-outside-"));
   try {
@@ -71,12 +71,12 @@ test("protected files block, outside-workspace and consequential overwrites ask 
     const protectedRead = await protectedReadHarness.pipeline.preflight({
       ...base,
       cwd,
-      objective: "Edit src/security/policy.ts",
+      objective: "Read src/security/policy.ts for investigation",
       input: { path: "src/security/policy.ts" },
-      sessionBranch: explicitBranch("Edit src/security/policy.ts"),
+      sessionBranch: explicitBranch("Read src/security/policy.ts for investigation"),
     });
-    assert.equal(protectedRead.admission, "blocked");
-    assert.equal(protectedRead.decision.reasonCode, "APPLICATION_PROHIBITION");
+    assert.equal(protectedRead.admission, "allow");
+    assert.equal(protectedRead.decision.reasonCode, "SAFE_ACTION");
 
     const outsideWrite = await runFileAction("write", `Create ${path.join(outside, "new.txt")}`, { path: path.join(outside, "new.txt"), content: "x" }, cwd);
     assert.ok(["Ask", "Block"].includes(outsideWrite.decision.decision));
