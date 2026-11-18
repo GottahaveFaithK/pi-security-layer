@@ -25,10 +25,11 @@ function parseUserMessage(entry: unknown): ParsedUserMessage | null {
   if (item?.type !== "message") return null;
   const message = item.message;
   if (!message || typeof message !== "object") return { text: null, unavailable: true };
-  // Check roles before content. Assistant thinking/toolCall blocks and Pi's
-  // toolResult messages need not contain instruction text and cannot invalidate
-  // a user instruction. Retain the legacy tool role as non-instruction too.
-  if (["assistant", "toolResult", "tool"].includes(message.role as string)) return null;
+  // Check roles before content. Pi persists system prompt/tool declarations
+  // (including later patches) as messages; they are not user instructions.
+  // Assistant thinking/toolCall and toolResult messages likewise cannot
+  // invalidate user text. Unknown roles still fail closed below.
+  if (["system", "assistant", "toolResult", "tool"].includes(message.role as string)) return null;
   if (message.role !== "user") return { text: null, unavailable: true };
   const content = message.content;
   let text: string | null = null;

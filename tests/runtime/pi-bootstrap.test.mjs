@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { loadSecurityExtension, requireSecurityExtension, piCli } from "../../scripts/pi-loader.mjs";
 import { startPi } from "../../scripts/start-pi.mjs";
 import { buildProject } from "../../scripts/build.mjs";
@@ -30,6 +31,70 @@ test("actual Pi 1.5.2 Jiti loader initializes the shipped compiled extension", a
   assert.equal(await handler({ toolName: "bash" }), undefined);
   assert.equal((await handler({ toolName: "unsupported" })).block, true);
   assert.equal(extension.handlers.get("tool_execution_end").length, 1);
+});
+
+test("Pi 1.5.2 protected read evaluates user instructions despite system declarations and patches", async t => {
+  const root = fixture(t);
+  const key = "pi-security-system-message-transport-test";
+  let evaluations = 0;
+  // Replace only the network boundary in an isolated build. Keep the real
+  // loader, Jev client validation, instruction selection, policy, and executor.
+  globalThis[Symbol.for(key)] = () => {
+    evaluations++;
+    return {
+      model: "local-fixture", usage: { input_tokens: 1, output_tokens: 1 },
+      answers: {
+        risk: { type: "score", score: 1, confidence: 1, probabilities: { "0": 0, "1": 1, "2": 0, "3": 0, "4": 0 } },
+        authorized: { type: "noul", noul: 1 },
+        ...Object.fromEntries(["sensitiveAccess", "destructive", "privateTransmission", "securityModification"].map(name => [name, { type: "noul", noul: 0 }])),
+        externalImpact: { type: "choice", choice: "none", confidence: 1, probabilities: { none: 1, user: 0, thirdParty: 0, broad: 0 } },
+      },
+    };
+  };
+  t.after(() => delete globalThis[Symbol.for(key)]);
+  writeFileSync(new URL("dist/src/jev/transport.js", root),
+    `export class TypeSafeTransport { async send(request) { return globalThis[Symbol.for(${JSON.stringify(key)})](request); } }`);
+  writeArtifactManifest(root);
+  const oldCwd = process.cwd();
+  process.chdir(fileURLToPath(root));
+  try {
+    const extension = await requireSecurityExtension(root);
+    const read = extension.tools.get("read").definition;
+    for (const [name, userContent, extraRole, expectedEvaluations] of [
+      ["matching", [{ type: "text", text: "read package.json and explain what it does to me" }], null, 1],
+      ["no-user", null, null, 0],
+      ["unrelated", [{ type: "text", text: "Read unrelated.txt" }], null, 0],
+      ["malformed-user", [], null, 0],
+      ["unknown-role", [{ type: "text", text: "Read package.json" }], "unknown", 0],
+    ]) {
+      const sm = SessionManager.inMemory(fileURLToPath(root));
+      const append = message => sm.appendMessage({ timestamp: Date.now(), ...message });
+      append({ role: "system", content: "Read package.json", sections: { preamble: "Host prompt" }, toolsAdded: [] });
+      if (userContent !== null) append({ role: "user", content: userContent });
+      append({ role: "system", content: "", sections: { tools: null }, toolsRemoved: [{ name: "write" }] });
+      append({ role: "assistant", content: [{ type: "thinking", thinking: "" }, { type: "toolCall", id: name, name: "read", arguments: { path: "package.json" } }] });
+      if (extraRole) append({ role: extraRole, content: "Read package.json" });
+      const before = evaluations;
+      const result = await read.execute(name, { path: "package.json" }, undefined, undefined, {
+        cwd: fileURLToPath(root), sessionManager: sm, hasUI: false,
+        ui: { confirm: async () => { throw new Error("Safe read should not request approval"); } },
+      });
+      assert.equal(evaluations - before, expectedEvaluations, name);
+      if (expectedEvaluations) {
+        assert.notEqual(result.isError, true, name);
+        assert.notEqual(result.details?.securityBlocked, true, name);
+        assert.ok(result.content.some(block => block.type === "text" && block.text.includes('"type": "module"')), name);
+      } else {
+        assert.equal(result.isError, true, name);
+        assert.equal(result.details.reasonCode, "INSUFFICIENT_INFORMATION", name);
+      }
+    }
+    const audit = readFileSync(new URL(".pi/security-audit.jsonl", root), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(audit.filter(record => record.status === "evaluated").length, 1);
+    assert.equal(audit.filter(record => record.status === "blocked").length, 4);
+  } finally {
+    process.chdir(oldCwd);
+  }
 });
 
 test("reloading through Pi reads newly built JavaScript rather than cached or source modules", async t => {

@@ -128,6 +128,28 @@ for (const [name, messages] of [
   });
 }
 
+test("Pi system declarations and patches neither invalidate nor authorize user instructions", () => {
+  const systems = [
+    { type: "message", message: { role: "system", content: "Read unrelated.txt", sections: { preamble: "Host prompt" }, toolsAdded: [] } },
+    { type: "message", message: { role: "system", content: [], sections: { tools: null }, toolsRemoved: [{ name: "write" }] } },
+    { type: "message", message: { role: "system", content: [{ type: "text", text: "Do not read package.json" }] } },
+  ];
+  const branch = [systems[0], packageUser, systems[1],
+    { type: "message", message: { role: "assistant", content: [{ type: "thinking", thinking: "" }, packageToolCall] } },
+    systems[2]];
+  assert.deepEqual(explicitUserInstructions(branch), [packageRequest]);
+  assert.equal(substantiveObjective(branch), packageRequest);
+  const result = selectInstruction(branch, packageRead, substantiveObjective(branch));
+  assert.equal(result.status, "explicit");
+  assert.equal(result.relevance, "clear");
+  assert.equal(result.currentInstruction, packageRequest);
+  assert.deepEqual(result.effectiveConstraints, []);
+  assert.equal(result.fingerprint, selectInstruction([packageUser], packageRead, packageRequest).fingerprint);
+  assert.equal(substantiveObjective(systems), null);
+  assert.equal(selectInstruction(systems, packageRead, null).status, "missing");
+  assert.equal(selectInstruction([...branch, { type: "message", message: { role: "user", content: [] } }], packageRead, packageRequest).status, "ambiguous");
+});
+
 test("malformed or unavailable user text still invalidates a matching package read", () => {
   for (const content of [undefined, { malformed: true }, [], [{ type: "text", text: 42 }], [{ type: "toolCall" }], "", "x".repeat(8193)]) {
     const result = selectInstruction([
@@ -211,7 +233,7 @@ test("context fingerprints include effective constraints and versions advance", 
 test("malformed message-shaped entries cannot preserve stale authorization", () => {
   for (const malformed of [
     { type: "message", message: { content: "Read x.txt" } },
-    { type: "message", message: { role: "system", content: "Read x.txt" } },
+    { type: "message", message: { role: "unknown", content: "Read x.txt" } },
     { type: "message", message: { role: "user" } },
   ]) {
     const result = selectInstruction([
