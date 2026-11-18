@@ -46,6 +46,31 @@ test("controlled bash tool performs descriptor-bound Jev approval and exact exec
   assert.ok(audit.some(record => record.status === "completed"));
 });
 
+test("Bash approval UI offers exact one-call approval only, never a reusable scope", async () => {
+  const audit: AuditRecord[] = [];
+  const client = { evaluate: async () => ({ evaluation }) };
+  const tool = createControlledBashTool(process.cwd(), pipeline(audit, client), async record => { audit.push(record); }, true);
+  let choices: string[] = [];
+  const ctx = context(() => Promise.resolve(false));
+  ctx.ui.select = async (_title: string, options: string[]) => { choices = options; return options[0]; };
+  const result = await tool.execute("once-only", { command: process.platform === "win32" ? "echo once-only" : "printf once-only" }, undefined, undefined, ctx);
+  assert.equal(result.isError, false, JSON.stringify(result));
+  assert.deepEqual(choices, ["Approve this exact command once", "Deny"]);
+  assert.equal(audit.some(record => record.reasonCode === "APPROVAL_SCOPE_CREATED"), false);
+
+  const scopeAudit: AuditRecord[] = [];
+  const guardedPipeline = pipeline(scopeAudit, client);
+  const branch = [{ type: "message", message: { role: "user", content: "run this command" } }];
+  const scopeResult = await guardedPipeline.preflight({
+    sessionId: "integration-session", toolCallId: "scope-rejected", toolName: "bash",
+    cwd: process.cwd(), input: { command: "echo must-not-run" }, descriptorFingerprint: "descriptor-binding",
+    objective: "run this command", sessionBranch: branch, hasUI: true,
+    confirm: async () => true, chooseApproval: async () => ({ mode: "scope" }),
+  });
+  assert.equal(scopeResult.admission, "ask-rejected");
+  assert.equal(scopeAudit.some(record => record.reasonCode === "BASH_SCOPE_APPROVAL_UNSUPPORTED"), true);
+});
+
 test("controlled bash sends the latest relevant instruction separately from the objective", async () => {
   const audit: AuditRecord[] = [];
   const requests: any[] = [];

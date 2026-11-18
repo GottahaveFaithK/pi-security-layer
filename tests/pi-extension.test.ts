@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import securityLayer, { createToolCallHandler, SUPPORTED_TOOLS } from "../src/security/pi-extension.js";
+import securityLayer, { controlledBashTestingEnabled, createToolCallHandler, SUPPORTED_TOOLS } from "../src/security/pi-extension.js";
 
 function fakePi() {
   const handlers = new Map<string, Function>();
@@ -12,6 +12,13 @@ function fakePi() {
     registerTool: (tool: unknown) => { tools.set((tool as { name: string }).name, tool); },
   };
 }
+
+test("controlled Bash testing opt-in is exact and disabled by default", () => {
+  assert.equal(controlledBashTestingEnabled({}), false);
+  assert.equal(controlledBashTestingEnabled({ PI_SECURITY_ENABLE_CONTROLLED_BASH: "true" }), false);
+  assert.equal(controlledBashTestingEnabled({ PI_SECURITY_ENABLE_CONTROLLED_BASH: "0" }), false);
+  assert.equal(controlledBashTestingEnabled({ PI_SECURITY_ENABLE_CONTROLLED_BASH: "1" }), true);
+});
 
 test("shipped extension registers exact overrides for supported tools and lifecycle observation", () => {
   const pi = fakePi();
@@ -27,6 +34,27 @@ test("shipped extension registers exact overrides for supported tools and lifecy
   assert.equal(pi.handlers.has("before_agent_start"), true);
   assert.equal(pi.handlers.has("session_before_switch"), true);
   assert.equal(pi.handlers.has("session_shutdown"), true);
+});
+
+test("extension opt-in selects only the controlled Bash implementation", async () => {
+  const previous = process.env.PI_SECURITY_ENABLE_CONTROLLED_BASH;
+  try {
+    delete process.env.PI_SECURITY_ENABLE_CONTROLLED_BASH;
+    const disabledPi = fakePi();
+    securityLayer(disabledPi as never);
+    const disabled = await (disabledPi.tools.get("bash") as any).execute("call", { command: "echo no" }, undefined, undefined, undefined);
+    assert.equal(disabled.details.reasonCode, "BASH_RUNTIME_VALIDATION_INCOMPLETE");
+
+    process.env.PI_SECURITY_ENABLE_CONTROLLED_BASH = "1";
+    const enabledPi = fakePi();
+    securityLayer(enabledPi as never);
+    const enabled = await (enabledPi.tools.get("bash") as any).execute("call", { command: "echo no" }, undefined, undefined, undefined);
+    assert.notEqual(enabled.details.reasonCode, "BASH_RUNTIME_VALIDATION_INCOMPLETE");
+    assert.equal(enabled.details.securityBlocked, true);
+  } finally {
+    if (previous === undefined) delete process.env.PI_SECURITY_ENABLE_CONTROLLED_BASH;
+    else process.env.PI_SECURITY_ENABLE_CONTROLLED_BASH = previous;
+  }
 });
 
 test("Pi lifecycle hooks start, transition, and invalidate process-local task state", () => {

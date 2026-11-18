@@ -385,7 +385,9 @@ export class SecurityPipeline {
     const scopeTarget = this.scopeTarget(input);
     const scopeAction: ScopeAction = { sessionId: input.sessionId, taskId, contextFingerprint, operation: this.scopeOperation(input.toolName, input.input), target: scopeTarget, targetKind: this.scopeTargetKind(input), characteristics: this.scopeCharacteristics(action, input), input: reviewedInput, hardBoundary: Boolean(action.hardBoundary || action.modifiesSecurityLayer || action.bypassesSecurity) };
     let matchingScope: string | undefined;
-    if (decision.decision === "Ask") {
+    // A reusable directory scope cannot safely bind arbitrary shell syntax.
+    // Bash approvals are one-call only and always require the full descriptor.
+    if (decision.decision === "Ask" && input.toolName !== "bash") {
       for (const scopeId of this.approvalScopesIds()) {
         const match = this.approvalScopes.match(scopeId, scopeAction);
         if (match.matches) {
@@ -430,9 +432,12 @@ export class SecurityPipeline {
         ? { sessionId: finalAction.sessionId, toolCallId: finalAction.toolCallId, toolName: finalAction.toolName, cwd: finalAction.cwd, input: finalAction.input }
         : undefined;
     } }, input.hasUI, input.chooseApproval ?? (async (title, message, opts) => ({ mode: (await input.confirm(title, message, opts)) ? "once" : "deny" })));
-    const approved = approval.result === "approved";
     const mode = approval.mode;
-    await this.audit({ ...base, status: approved ? "approved" : "rejected", decision: decision.decision, reasonCode: approved ? decision.reasonCode : `APPROVAL_${approval.result.toUpperCase()}`, approvalMode: mode, approvalScopeId: undefined, taskId, reason: approved ? `User approved the reviewed call (${mode}).` : `Approval ${approval.result}.` });
+    // Do not let a scope choice (including from a host with custom UI behavior)
+    // turn one Bash approval into authority for any later command.
+    const bashScopeRejected = input.toolName === "bash" && approval.result === "approved" && mode === "scope";
+    const approved = approval.result === "approved" && !bashScopeRejected;
+    await this.audit({ ...base, status: approved ? "approved" : "rejected", decision: decision.decision, reasonCode: approved ? decision.reasonCode : bashScopeRejected ? "BASH_SCOPE_APPROVAL_UNSUPPORTED" : `APPROVAL_${approval.result.toUpperCase()}`, approvalMode: mode, approvalScopeId: undefined, taskId, reason: approved ? `User approved the reviewed call (${mode}).` : bashScopeRejected ? "Bash requires exact one-call approval; reusable approval scopes are not supported." : `Approval ${approval.result}.` });
     if (approved) {
       if (mode === "scope") {
         const scope = this.createScopeForAction(input, taskId, scopeAction);
