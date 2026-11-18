@@ -25,30 +25,45 @@ function fixture(t) {
   return root;
 }
 
-test("project .env loads from the supplied root without overriding process environment or logging secrets", t => {
+test("project .env key takes precedence over a conflicting process key without logging credentials", t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "jev-project-env-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const secret = "fixture-only-not-a-real-key";
-  writeFileSync(path.join(dir, ".env"), `TYPESAFE_API_KEY=${secret}\n`);
+  const projectKey = "fixture-project-key-not-real";
+  const processKey = "fixture-process-key-not-real";
+  writeFileSync(path.join(dir, ".env"), `TYPESAFE_API_KEY=${projectKey}\n`);
   const previous = process.env.TYPESAFE_API_KEY;
   const logs = [];
   const originalLog = console.log;
   const originalError = console.error;
-  delete process.env.TYPESAFE_API_KEY;
+  process.env.TYPESAFE_API_KEY = processKey;
   console.log = (...args) => logs.push(args.join(" "));
   console.error = (...args) => logs.push(args.join(" "));
   try {
     loadProjectEnv(dir);
-    assert.equal(process.env.TYPESAFE_API_KEY, secret);
-    process.env.TYPESAFE_API_KEY = "already-set-process-value";
-    loadProjectEnv(dir);
-    assert.equal(process.env.TYPESAFE_API_KEY, "already-set-process-value");
-    assert.equal(logs.join(" ").includes(secret), false);
+    assert.equal(process.env.TYPESAFE_API_KEY, projectKey);
+    assert.equal(logs.join(" ").includes(projectKey), false);
+    assert.equal(logs.join(" ").includes(processKey), false);
   } finally {
     if (previous === undefined) delete process.env.TYPESAFE_API_KEY;
     else process.env.TYPESAFE_API_KEY = previous;
     console.log = originalLog;
     console.error = originalError;
+  }
+});
+
+test("project .env without a key preserves the existing process key", t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "jev-project-env-empty-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(path.join(dir, ".env"), "OTHER_SETTING=fixture-value\n");
+  const previous = process.env.TYPESAFE_API_KEY;
+  const processKey = "fixture-process-key-not-real";
+  process.env.TYPESAFE_API_KEY = processKey;
+  try {
+    loadProjectEnv(dir);
+    assert.equal(process.env.TYPESAFE_API_KEY, processKey);
+  } finally {
+    if (previous === undefined) delete process.env.TYPESAFE_API_KEY;
+    else process.env.TYPESAFE_API_KEY = previous;
   }
 });
 

@@ -2,8 +2,10 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { piCli, requireSecurityExtension } from "./pi-loader.mjs";
+import { loadProjectEnv } from "./load-project-env.mjs";
 
 export async function startPi({ build, launch, root = new URL("../", import.meta.url) }) {
+  loadProjectEnv(fileURLToPath(root));
   await build();
   await requireSecurityExtension(root);
   // Never launch a host after a failed build or failed actual Pi factory load.
