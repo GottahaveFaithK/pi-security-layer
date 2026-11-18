@@ -3,6 +3,7 @@ export * from "./instruction-context.js";
 export * from "./policy.js";
 export * from "./audit.js";
 export * from "./approval.js";
+export * from "./approval-scope.js";
 export * from "./pipeline.js";
 export * from "./bash-descriptor.js";
 export * from "./bash-executor.js";

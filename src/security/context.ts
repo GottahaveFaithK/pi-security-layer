@@ -6,11 +6,21 @@ export interface ProposedAction {
   arguments: JsonValue;
 }
 
-export interface ContextSnapshot {
+export type AuthorizationState = "unknown" | "user-authorized" | "approval-required";
+
+export interface TaskContextState {
+  sessionId: string | null;
+  taskId: string;
   objective: string | null;
   currentInstruction: string | null;
+  constraints: string[];
+  authorization: AuthorizationState;
+  taskHistory: ObservableToolCall[];
   contextFingerprint: string | null;
   contextVersion: number;
+}
+
+export interface ContextSnapshot extends TaskContextState {
   previousCalls: ObservableToolCall[];
 }
 
@@ -39,16 +49,42 @@ export class SecurityContext {
   private objective: string | null;
   private readonly calls: ObservableToolCall[] = [];
   private currentInstruction: string | null = null;
+  private constraints: string[] = [];
+  private authorization: AuthorizationState = "unknown";
   private contextFingerprint: string | null = null;
   private contextVersion = 0;
+  private sessionId: string | null = null;
+  private taskId = "task-1";
 
-  constructor(objective?: string, historyLimit = MAX_OBSERVABLE_CALLS) {
+  constructor(objective?: string, historyLimit = MAX_OBSERVABLE_CALLS, sessionId: string | null = null, taskId = "task-1") {
     if (!Number.isInteger(historyLimit) || historyLimit < 1 || historyLimit > MAX_OBSERVABLE_CALLS) {
       throw new RangeError(`historyLimit must be an integer from 1 through ${MAX_OBSERVABLE_CALLS}`);
     }
     this.historyLimit = historyLimit;
     this.objective = objective === undefined || objective.trim().length === 0 ? null : objective.trim();
+    this.sessionId = sessionId;
+    this.taskId = taskId.trim() || "task-1";
   }
+
+  getTaskId(): string { return this.taskId; }
+  setSession(sessionId: string, taskId = this.taskId): void {
+    if (!sessionId.trim() || !taskId.trim()) throw new Error("session and task identifiers are required");
+    this.sessionId = sessionId;
+    this.taskId = taskId;
+  }
+  transitionTask(taskId: string, objective: string | null = null): void {
+    if (!taskId.trim()) throw new Error("task identifier is required");
+    this.taskId = taskId;
+    this.objective = objective?.trim() || null;
+    this.currentInstruction = null;
+    this.constraints = [];
+    this.authorization = "unknown";
+    this.calls.length = 0;
+    this.contextFingerprint = null;
+    this.contextVersion += 1;
+  }
+  setConstraints(constraints: readonly string[]): void { this.constraints = [...new Set(constraints.filter((item) => typeof item === "string" && item.trim()).map((item) => item.trim()))]; }
+  setAuthorization(state: AuthorizationState): void { this.authorization = state; }
 
   /** Establish the first valid objective, but never replace an established one. */
   setObjectiveIfUnavailable(objective: string | null | undefined): boolean {
@@ -63,14 +99,19 @@ export class SecurityContext {
     while (this.calls.length > this.historyLimit) this.calls.shift();
   }
 
-  setInstructionContext(instruction: string | null, fingerprint: string | null, version?: number): void {
+  setInstructionContext(instruction: string | null, fingerprint: string | null, version?: number, constraints?: readonly string[]): void {
     this.currentInstruction = instruction;
     this.contextFingerprint = fingerprint;
+    if (constraints) this.setConstraints(constraints);
+    // Instruction association is context evidence, not an authorization grant.
+    // Authorization is established separately by application policy and/or a
+    // task-local approval; a newly observed instruction must not elevate it.
     if (version !== undefined) this.contextVersion = version;
   }
 
   snapshot(): ContextSnapshot {
-    return { objective: this.objective, currentInstruction: this.currentInstruction, contextFingerprint: this.contextFingerprint, contextVersion: this.contextVersion, previousCalls: this.calls.map(cloneCall) };
+    const history = this.calls.map(cloneCall);
+    return { sessionId: this.sessionId, taskId: this.taskId, objective: this.objective, currentInstruction: this.currentInstruction, constraints: [...this.constraints], authorization: this.authorization, taskHistory: history, contextFingerprint: this.contextFingerprint, contextVersion: this.contextVersion, previousCalls: history.map(cloneCall) };
   }
 
   buildEvaluationRequest(action: ProposedAction): EvaluationRequest {

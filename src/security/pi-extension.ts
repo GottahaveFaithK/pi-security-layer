@@ -42,6 +42,12 @@ export default function securityLayer(pi: ExtensionAPI): void {
   }
   pi.registerTool(createControlledBashTool(cwd, pipeline, createFileAuditWriter(() => process.cwd())) as any);
   pi.on("tool_call", createToolCallHandler());
+  pi.on("session_start", (_event, ctx) => {
+    const sessionId = ctx.sessionManager.getSessionId();
+    pipeline.startTask(sessionId, `task-${sessionId}`);
+  });
+  pi.on("session_shutdown", (_event, ctx) => pipeline.invalidateSession(ctx.sessionManager.getSessionId()));
+  pi.on("session_before_switch", (_event, ctx) => pipeline.invalidateSession(ctx.sessionManager.getSessionId()));
   pi.on("tool_execution_end", async (event: ToolExecutionEndEvent, ctx: ExtensionContext) => {
     await pipeline.executionEnd({
       sessionId: ctx.sessionManager.getSessionId(), toolCallId: event.toolCallId,

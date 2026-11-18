@@ -62,17 +62,17 @@ test("controlled bash sends the latest relevant instruction separately from the 
 });
 
 test("controlled bash policy block and evaluator failure perform zero spawns", async () => {
-  for (const client of [
+  for (const [index, client] of [
     { evaluate: async () => ({ evaluation: { ...evaluation, risk: { score: 4, confidence: 1 } } }) },
     { evaluate: async () => { throw new Error("local Jev failure"); } },
-  ]) {
+  ].entries()) {
     const audit: AuditRecord[] = [];
     let confirmed = false;
     const tool = createControlledBashTool(process.cwd(), pipeline(audit, client), async record => { audit.push(record); }, true);
     const result = await tool.execute(`blocked-${confirmed}`, { command: "echo must-not-run" }, undefined, undefined, context(() => { confirmed = true; return Promise.resolve(true); }));
-    assert.equal(result.isError, true);
-    assert.equal(confirmed, false);
-    assert.equal(audit.some(record => record.status === "actually_spawned"), false);
+    assert.equal(result.isError, index === 1, JSON.stringify(result));
+    assert.equal(confirmed, index === 0);
+    assert.equal(audit.some(record => record.status === "actually_spawned"), index === 0);
   }
 });
 

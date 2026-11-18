@@ -2,19 +2,22 @@
 
 ## Supported workflow
 
-From the repository root, install the locked dependencies (`npm ci`), configure the Jev API key, then run:
+From the repository root, install the locked dependencies (`npm ci`), create a
+project-local `.env` file if needed, configure the Jev API key, then run:
 
 ```sh
-cp .env.example .env
-# Edit .env and replace the placeholder with your TYPESAFE_API_KEY
+# Create .env manually and add this setting when Jev access is configured:
+TYPESAFE_API_KEY=replace-with-your-key
 npm start -- --no-session
 ```
 
 The extension loads `.env` from the project root (based on the extension file's
 location), not from the shell's current directory. `.env` is ignored by Git.
-An already-set `TYPESAFE_API_KEY` environment variable takes precedence over the
-file. Keep the key private; never commit or paste it into logs/issues. If neither
-source provides a key, the Jev transport fails closed with a configuration error.
+Do not commit the file or replace the placeholder with a real key in tracked
+content. An already-set `TYPESAFE_API_KEY` environment variable takes precedence
+over the file. Keep the key private; never commit or paste it into logs/issues.
+If neither source provides a key, the Jev transport fails closed with a
+configuration error.
 
 This uses the project's pinned Pi **1.5.2**, not an arbitrary global `pi`:
 
@@ -94,7 +97,7 @@ launcher still requires a successful security preflight before invoking any CLI
 mode. The launcher checks returned errors and required registrations explicitly.
 
 ```sh
-npm test                 # existing 154 behavior tests + actual-loader tests
+npm test                 # behavior and integration tests
 npm run test:bootstrap   # runtime loader/CLI/startup/input-boundary tests
 npm run check:inputs     # no-emission compiler dependency-graph check
 npm run build            # safe on clean and populated output trees

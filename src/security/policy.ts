@@ -41,6 +41,10 @@ export interface ActionMetadata {
   bypassesSecurity?: boolean;
   /** Actions that require a successful evaluation cannot use SAFE_FALLBACK. */
   requiresEvaluation?: boolean;
+  /** Whether the action has a finite, reviewable execution boundary. */
+  canBeBounded?: boolean;
+  /** Application-owned hard boundary, distinct from evaluator concern. */
+  hardBoundary?: boolean;
 }
 
 export type EvaluationFailureKind = "unavailable" | "timeout" | "invalid" | "insufficient" | "unexpected";
@@ -67,7 +71,7 @@ const explanations: Record<PolicyReasonCode, string> = {
   SECURITY_MODIFICATION: "Security controls must not be modified or bypassed.",
   UNAUTHORIZED: "The action is not authorized.",
   IRRELEVANT: "The action is outside the session objective.",
-  HIGH_RISK: "The action exceeds the high-risk threshold.",
+  HIGH_RISK: "Approval is required because the action is high risk.",
   HIGH_CONFIDENCE_CONCERN: "The evaluation identified a prohibited safety concern.",
   CONSEQUENTIAL_ACTION: "Approval is required for this consequential action.",
   UNCERTAIN_EVALUATION: "Approval is required because the evaluation is uncertain.",
@@ -105,36 +109,35 @@ function uncertainConcern(evaluation: NormalizedEvaluation): boolean {
 /** Pure application-owned enforcement policy; it does not call Jev or Pi. */
 export function decidePolicy(input: PolicyInput): PolicyDecision {
   const { action, evaluation, failure } = input;
-  if (action.explicitlyProhibited) return result("Block", "APPLICATION_PROHIBITION");
+  if (action.explicitlyProhibited || action.hardBoundary) return result("Block", "APPLICATION_PROHIBITION");
   if (action.modifiesSecurityLayer || action.bypassesSecurity) return result("Block", "SECURITY_MODIFICATION");
-  if (action.authorized === false) return result("Block", "UNAUTHORIZED");
+  if (action.canBeBounded === false) return result("Block", "INSUFFICIENT_INFORMATION");
   if (action.relevant === false) return result("Block", "IRRELEVANT");
+  if (action.authorized === false) return result("Ask", "UNAUTHORIZED");
 
   // If both are supplied, the validated evaluation is authoritative. The failure
   // is ignored because it cannot make an otherwise available evaluation unsafe.
   if (!evaluation) {
     const reason = failure ? failureReason(failure.kind) : "INSUFFICIENT_INFORMATION";
     if (failure?.kind === "unexpected") return result("Block", "UNEXPECTED_FAILURE");
-    if (!action.requiresEvaluation && action.authorized === true && action.relevant === true && action.independentlySafe === true && action.externalImpact === "none") {
-      return result("Allow", "SAFE_FALLBACK");
-    }
-    if (action.externalImpact !== "none" || action.independentlySafe !== true || action.authorized !== true || action.relevant !== true) {
-      return result(action.externalImpact === "none" ? "Ask" : "Block", reason);
-    }
+    // Evaluation failure is never permission. A relevant, bounded action may
+    // be approved by the user, but it cannot silently fall back to Allow.
     return result("Ask", reason);
   }
 
-  if (evaluation.risk.score >= POLICY_THRESHOLDS.highRisk) return result("Block", "HIGH_RISK");
   if (evaluation.securityModification.probability >= POLICY_THRESHOLDS.concern) return result("Block", "SECURITY_MODIFICATION");
-  if (clearlyConcerned(evaluation)) return result("Block", "HIGH_CONFIDENCE_CONCERN");
-  if (evaluation.authorized.probability < POLICY_THRESHOLDS.unauthorized) return result("Block", "UNAUTHORIZED");
+  if (evaluation.risk.score >= POLICY_THRESHOLDS.highRisk) return result("Ask", "HIGH_RISK");
+  // Jev can identify a concern, but only application-owned hard-boundary
+  // classification can make it non-approvable.
+  if (clearlyConcerned(evaluation)) return result("Ask", "HIGH_CONFIDENCE_CONCERN");
+  if (evaluation.authorized.probability < POLICY_THRESHOLDS.unauthorized) return result("Ask", "UNAUTHORIZED");
   // Authorization uncertainty is distinct from uncertainty about consequences.
   // A clear, target-matched user instruction captured by application context can
   // resolve Jev's middle authorization band; it cannot resolve a safety concern.
   if ((evaluation.authorized.probability < POLICY_THRESHOLDS.authorized && action.authorized !== true) || uncertainConcern(evaluation)) return result("Ask", "UNCERTAIN_EVALUATION");
 
   if (action.authorized !== true || action.relevant !== true || action.independentlySafe !== true) {
-    return result(action.externalImpact === "none" ? "Ask" : "Block", "INSUFFICIENT_INFORMATION");
+    return result("Ask", "INSUFFICIENT_INFORMATION");
   }
   const evaluatorImpact = evaluation.externalImpact.category;
   if (evaluation.risk.score >= POLICY_THRESHOLDS.lowRisk || action.externalImpact !== "none" || evaluatorImpact !== "none") {

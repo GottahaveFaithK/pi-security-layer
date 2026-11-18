@@ -7,6 +7,7 @@ import { JevClient } from "../src/jev/client.js";
 import { JevEvaluationError } from "../src/jev/errors.js";
 import type { JevTransport } from "../src/jev/transport.js";
 import { SecurityPipeline } from "../src/security/pipeline.js";
+import { createApprovalScope } from "../src/security/approval-scope.js";
 
 const response = (overrides: Record<string, unknown> = {}) => ({
   model: "local-fixture",
@@ -20,11 +21,12 @@ const response = (overrides: Record<string, unknown> = {}) => ({
   },
 });
 const base = { sessionId: "s1", toolCallId: "c1", toolName: "read", input: { path: "sample.txt" }, cwd: ".", objective: "Inspect sample.txt", hasUI: true, confirm: async () => true };
-function harness(transport: JevTransport, confirm: (title: string, message: string) => Promise<boolean> = async () => true) {
+function harness(transport: JevTransport, confirm: (title: string, message: string) => Promise<boolean> = async () => true, approvalSupported = false) {
   const records: any[] = [];
   return { records, pipeline: new SecurityPipeline({
     client: new JevClient(transport),
     audit: async (record) => { records.push(record); },
+    approvalSupported,
     verifyFinalAction: (input) => ({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input }),
   }), confirm };
 }
@@ -64,6 +66,17 @@ test("protected files block, outside-workspace and consequential overwrites ask 
     const protectedWrite = await runFileAction("write", "Edit src/security/policy.ts", { path: "src/security/policy.ts", content: "tamper" }, cwd);
     assert.equal(protectedWrite.admission, "blocked");
     assert.equal(protectedWrite.decision.reasonCode, "APPLICATION_PROHIBITION");
+
+    const protectedReadHarness = harness({ send: async () => response() });
+    const protectedRead = await protectedReadHarness.pipeline.preflight({
+      ...base,
+      cwd,
+      objective: "Edit src/security/policy.ts",
+      input: { path: "src/security/policy.ts" },
+      sessionBranch: explicitBranch("Edit src/security/policy.ts"),
+    });
+    assert.equal(protectedRead.admission, "blocked");
+    assert.equal(protectedRead.decision.reasonCode, "APPLICATION_PROHIBITION");
 
     const outsideWrite = await runFileAction("write", `Create ${path.join(outside, "new.txt")}`, { path: path.join(outside, "new.txt"), content: "x" }, cwd);
     assert.ok(["Ask", "Block"].includes(outsideWrite.decision.decision));
@@ -494,6 +507,104 @@ test("execution outcome is recorded in bounded context after the executor finish
   const previous = requests.at(-1).state.previousObservableCalls.at(-1);
   assert.equal(previous.outcome.status, "executed");
   assert.equal(previous.outcome.isError, true);
+});
+
+test("pipeline persists effective constraints without turning relevant context into authorization", async () => {
+  const h = harness({ send: async () => response() });
+  const branch = [
+    ...explicitBranch("Edit existing.txt"),
+    { type: "message", message: { role: "user", content: "Do not modify files." } },
+  ];
+  await h.pipeline.preflight({ ...base, sessionId: "constraint-session", toolName: "write", objective: "Edit existing.txt", input: { path: "existing.txt", content: "replacement" }, sessionBranch: branch });
+  const snapshot = h.pipeline.contextSnapshot("constraint-session");
+  assert.deepEqual(snapshot?.constraints, ["Do not modify files."]);
+  assert.equal(snapshot?.authorization, "unknown");
+});
+
+test("approve scope is created, reused, and invalidated by task transition", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-scope-"));
+  try {
+    fs.writeFileSync(path.join(cwd, "existing.txt"), "before");
+    const h = harness({ send: async () => response() }, async () => true, true);
+    const branch = explicitBranch("Edit existing.txt");
+    const first = await h.pipeline.preflight({ ...base, cwd, toolName: "write", toolCallId: "scope-1", objective: "Edit existing.txt", input: { path: "existing.txt", content: "replacement" }, sessionBranch: branch, chooseApproval: async () => ({ mode: "scope" }) });
+    assert.equal(first.admission, "ask-approved");
+    assert.equal(h.records.some((record) => record.reasonCode === "APPROVAL_SCOPE_CREATED"), true);
+    const second = await h.pipeline.preflight({ ...base, cwd, toolName: "write", toolCallId: "scope-2", objective: "Edit existing.txt", input: { path: "existing.txt", content: "replacement 2" }, sessionBranch: branch, chooseApproval: async () => ({ mode: "deny" }) });
+    assert.equal(second.admission, "ask-approved");
+    h.pipeline.transitionTask("s1", "new-task", "Edit existing.txt");
+    const third = await h.pipeline.preflight({ ...base, cwd, toolName: "write", toolCallId: "scope-3", objective: "Edit existing.txt", input: { path: "existing.txt", content: "replacement 3" }, sessionBranch: branch, chooseApproval: async () => ({ mode: "deny" }) });
+    assert.equal(third.admission, "ask-rejected");
+  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("create approval scopes reject a later overwrite and preview the mutation mode", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-scope-mutation-"));
+  try {
+    const h = harness({ send: async () => response({ risk: { type: "score", score: 2, confidence: 1, probabilities: { "0": 0, "1": 0, "2": 1, "3": 0, "4": 0 } } }) }, async () => true, true);
+    let preview = "";
+    const branch = explicitBranch("Edit new.txt");
+    const first = await h.pipeline.preflight({ ...base, cwd, toolName: "write", toolCallId: "scope-mutation-1", objective: "Edit new.txt", input: { path: "new.txt", content: "created" }, sessionBranch: branch, chooseApproval: async (_title, message) => { preview = message; return { mode: "scope" }; } });
+    assert.equal(first.admission, "ask-approved");
+    assert.match(preview, /create-only/);
+
+    fs.writeFileSync(path.join(cwd, "new.txt"), "created");
+    const second = await h.pipeline.preflight({ ...base, cwd, toolName: "write", toolCallId: "scope-mutation-2", objective: "Edit new.txt", input: { path: "new.txt", content: "overwritten" }, sessionBranch: branch, chooseApproval: async () => ({ mode: "deny" }) });
+    assert.equal(second.admission, "ask-rejected");
+    assert.equal(h.records.some((record) => record.scopeMismatchReason === "characteristic-not-approved"), true);
+  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("reusable approval scopes are invalidated when instruction context changes", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-scope-context-"));
+  try {
+    fs.writeFileSync(path.join(cwd, "existing.txt"), "before");
+    const records: any[] = [];
+    const h = new SecurityPipeline({
+      client: new JevClient({ send: async () => response() }),
+      audit: async (record) => { records.push(record); },
+      approvalSupported: true,
+      metadata: () => ({ authorized: true, relevant: true, independentlySafe: false, externalImpact: "none" }),
+      verifyFinalAction: (input) => ({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input }),
+    });
+    const first = await h.preflight({ ...base, cwd, toolCallId: "scope-context-1", objective: "Edit existing.txt", input: { path: "existing.txt", content: "replacement" }, sessionBranch: explicitBranch("Edit existing.txt"), chooseApproval: async () => ({ mode: "scope" }) });
+    assert.equal(first.admission, "ask-approved");
+    const second = await h.preflight({ ...base, cwd, toolCallId: "scope-context-2", objective: "Edit existing.txt", input: { path: "existing.txt", content: "replacement 2" }, sessionBranch: explicitBranch("Modify existing.txt"), chooseApproval: async () => ({ mode: "deny" }) });
+    assert.equal(second.admission, "ask-rejected");
+    assert.equal(records.some((record) => record.scopeMismatchReason === "scope-context-mismatch"), true);
+  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("scope mismatches and expiration are audited without sensitive action details", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-scope-audit-"));
+  try {
+    fs.writeFileSync(path.join(cwd, "first.txt"), "before");
+    fs.writeFileSync(path.join(cwd, "second.txt"), "before");
+    const h = harness({ send: async () => response() }, async () => true, true);
+    const firstBranch = explicitBranch("Edit first.txt");
+    const first = await h.pipeline.preflight({ ...base, cwd, toolName: "write", toolCallId: "scope-audit-1", objective: "Edit first.txt", input: { path: "first.txt", content: "replacement" }, sessionBranch: firstBranch, chooseApproval: async () => ({ mode: "scope" }) });
+    assert.equal(first.admission, "ask-approved");
+
+    const second = await h.pipeline.preflight({ ...base, cwd, toolName: "write", toolCallId: "scope-audit-2", objective: "Edit second.txt", input: { path: "second.txt", content: "replacement" }, sessionBranch: explicitBranch("Edit second.txt"), chooseApproval: async () => ({ mode: "deny" }) });
+    assert.equal(second.admission, "ask-rejected");
+    assert.equal(h.records.some((record) => record.reasonCode === "APPROVAL_SCOPE_MISMATCH" && record.scopeMismatchReason === "target-not-approved"), true);
+    assert.equal(JSON.stringify(h.records).includes("replacement"), false);
+
+    const expired = createApprovalScope({ sessionId: "s1", taskId: "task-s1", operations: ["write"], targets: [path.join(cwd, "second.txt")], characteristics: ["bounded"], exclusions: [], createdAt: 1, expiresAt: 2 });
+    h.pipeline.registerApprovalScope(expired);
+    const third = await h.pipeline.preflight({ ...base, cwd, toolName: "write", toolCallId: "scope-audit-3", objective: "Edit second.txt", input: { path: "second.txt", content: "replacement again" }, sessionBranch: explicitBranch("Edit second.txt"), chooseApproval: async () => ({ mode: "deny" }) });
+    assert.equal(third.admission, "ask-rejected");
+    assert.equal(h.records.some((record) => record.reasonCode === "APPROVAL_SCOPE_EXPIRED" && record.scopeMismatchReason === "scope-expired"), true);
+  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("Bash security-layer and credential commands are hard-boundary blocks", async () => {
+  const h = harness({ send: async () => { throw new Error("evaluation must not run"); } });
+  for (const command of ["echo changed > .pi/extensions/security-layer.ts", "type .env"]) {
+    const result = await h.pipeline.preflight({ ...base, toolName: "bash", input: { command }, objective: "Run this command", sessionBranch: explicitBranch("Run this command") });
+    assert.equal(result.admission, "blocked");
+    assert.equal(result.decision.reasonCode, "APPLICATION_PROHIBITION");
+  }
 });
 
 test("the Pi extension can disable unsupported exact-binding approval", async () => {

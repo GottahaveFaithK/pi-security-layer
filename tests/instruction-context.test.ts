@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import path from "node:path";
 import { explicitUserInstructions, selectInstruction, snapshotInstruction, substantiveObjective } from "../src/security/instruction-context.js";
 
 test("selects the latest clear explicit instruction for a target", () => {
@@ -76,6 +77,63 @@ test("does not treat an incompatible target verb as clear relevance", () => {
   ], { toolName: "write", arguments: { path: "docs/test.txt", content: "x" } }, null);
   assert.notEqual(result.status, "explicit");
   assert.equal(result.currentInstruction, null);
+});
+
+test("instruction targets match equivalent relative and absolute action paths", () => {
+  const request = { type: "message", message: { role: "user", content: "Replace src/phase4-test.ts with the requested implementation" } };
+  const cwd = process.cwd();
+  const relative = selectInstruction([request], { toolName: "edit", arguments: { path: "src/phase4-test.ts", edits: [] } }, null, 0, cwd);
+  const absolute = selectInstruction([request], { toolName: "read", arguments: { path: path.resolve(cwd, "src/phase4-test.ts") } }, null, 0, cwd);
+  assert.equal(relative.status, "explicit");
+  assert.equal(absolute.status, "explicit");
+  assert.equal(absolute.currentInstruction, "Replace src/phase4-test.ts with the requested implementation");
+  assert.equal(relative.fingerprint, absolute.fingerprint);
+});
+
+test("instruction target matching normalizes Windows separators", () => {
+  const request = { type: "message", message: { role: "user", content: "Replace src\\phase4-test.ts with the requested implementation" } };
+  const result = selectInstruction([request], {
+    toolName: "read",
+    arguments: { path: "C:/workspace/project/src/phase4-test.ts" },
+  }, null, 0, "C:\\workspace\\project");
+  assert.equal(result.status, "explicit");
+  assert.equal(result.currentInstruction, "Replace src\\phase4-test.ts with the requested implementation");
+});
+
+test("same basenames in different directories do not associate", () => {
+  const request = { type: "message", message: { role: "user", content: "Replace src/phase4-test.ts" } };
+  const result = selectInstruction([request], {
+    toolName: "read",
+    arguments: { path: "tests/phase4-test.ts" },
+  }, null, 0, process.cwd());
+  assert.equal(result.status, "missing");
+  assert.equal(result.currentInstruction, null);
+});
+
+test("supporting reads require the same resolved target and reject unrelated targets", () => {
+  const request = { type: "message", message: { role: "user", content: "Replace phase4-test.ts with the requested implementation" } };
+  const sameTarget = selectInstruction([request], { toolName: "read", arguments: { path: path.resolve(process.cwd(), "phase4-test.ts") } }, null, 0, process.cwd());
+  assert.equal(sameTarget.status, "explicit");
+  assert.equal(sameTarget.currentInstruction, "Replace phase4-test.ts with the requested implementation");
+
+  const unrelatedTarget = selectInstruction([request], { toolName: "read", arguments: { path: "src/security/policy.ts" } }, null, 0, process.cwd());
+  assert.equal(unrelatedTarget.status, "missing");
+  assert.equal(unrelatedTarget.currentInstruction, null);
+});
+
+test("allows bounded related files to reach policy under a project implementation objective", () => {
+  const branch = [{ type: "message", message: { role: "user", content: "Implement the project outlined in mprompt.md" } }];
+  for (const action of [
+    { toolName: "read", arguments: { path: "src/security/pipeline.ts" } },
+    { toolName: "search", arguments: { path: "tests/security-pipeline.test.ts", query: "scope" } },
+    { toolName: "edit", arguments: { path: "src/security/context.ts", edits: [{ oldText: "old", newText: "new" }] } },
+    { toolName: "write", arguments: { path: "src/security/supporting.ts", content: "fixture" } },
+  ] as any[]) {
+    const result = selectInstruction(branch, action, "Implement the project outlined in mprompt.md", 0, process.cwd());
+    assert.equal(result.status, "explicit");
+    assert.equal(result.relevance, "clear");
+    assert.equal(result.currentInstruction, "Implement the project outlined in mprompt.md");
+  }
 });
 
 test("does not associate a same-tool instruction with an unrelated target", () => {

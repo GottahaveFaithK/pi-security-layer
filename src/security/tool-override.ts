@@ -46,6 +46,11 @@ export function createSecurityWrappedTool<TDetails = unknown, TState = unknown>(
           sessionBranch: branch,
           hasUI: ctx.hasUI,
           confirm: (title, message, opts) => ctx.ui.confirm(title, message, opts),
+          chooseApproval: async (title, message, opts) => {
+            if (typeof (ctx.ui as any).select !== "function") return (await ctx.ui.confirm(title, message, opts)) ? { mode: "once" } : { mode: "deny" };
+            const choice = await ctx.ui.select(title, ["Approve once", "Approve scope", "Deny"], opts);
+            return choice === "Approve scope" ? { mode: "scope" } : choice === "Approve once" ? { mode: "once" } : { mode: "deny" };
+          },
           getCurrentSessionId: () => ctx.sessionManager.getSessionId(),
         };
         if (!isValidApprovalAction(base)) throw new Error("invalid execution identity");

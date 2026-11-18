@@ -70,6 +70,15 @@ test("rejects empty objective recovery candidates", () => {
   assert.equal(context.snapshot().objective, null);
 });
 
+test("keeps instruction association separate from authorization and preserves constraints", () => {
+  const context = new SecurityContext("objective");
+  context.setInstructionContext("Edit the project", "context-1", 1, ["Do not modify generated files"]);
+  const snapshot = context.snapshot();
+  assert.equal(snapshot.currentInstruction, "Edit the project");
+  assert.deepEqual(snapshot.constraints, ["Do not modify generated files"]);
+  assert.equal(snapshot.authorization, "unknown");
+});
+
 test("rejects requests without an objective", () => {
   assert.equal(new SecurityContext().snapshot().objective, null);
   assert.throws(() => new SecurityContext().buildEvaluationRequest({ toolName: "read", arguments: null }), MissingObjectiveError);

@@ -95,6 +95,27 @@ test("real pipeline Allow invokes the wrapped executor exactly once", async () =
   assert.equal(executions, 1);
 });
 
+test("wrapped tool reuses a matching scope and rejects a mismatching target", async () => {
+  let executions = 0;
+  let prompts = 0;
+  const pipeline = realPipeline(async () => true, true, undefined, 2);
+  const original = { ...originalTool([], []), name: "write", execute: async () => { executions++; return { content: [{ type: "text", text: "ok" }] }; } } as any;
+  const wrapped = createSecurityWrappedTool(original, { pipeline });
+  const wrappedContext: any = context(async () => true);
+  wrappedContext.ui.select = async () => { prompts++; return "Approve scope"; };
+  await wrapped.execute("scope-wrapper-1", { path: "sample.txt", content: "one" }, undefined, undefined, wrappedContext);
+  assert.equal(executions, 1);
+  assert.equal(prompts, 1);
+  await wrapped.execute("scope-wrapper-2", { path: "sample.txt", content: "two" }, undefined, undefined, wrappedContext);
+  assert.equal(executions, 2);
+  assert.equal(prompts, 1);
+  wrappedContext.ui.select = async () => { prompts++; return "Deny"; };
+  const mismatch = await wrapped.execute("scope-wrapper-3", { path: "other.txt", content: "three" }, undefined, undefined, wrappedContext);
+  assert.equal(mismatch.isError, true);
+  assert.equal(executions, 2);
+  assert.equal(prompts, 1);
+});
+
 test("real pipeline Ask approval invokes the wrapped executor exactly once", async () => {
   let executions = 0;
   const original = { ...originalTool([], []), name: "write", execute: async () => { executions++; return { content: [{ type: "text", text: "ok" }] }; } } as any;

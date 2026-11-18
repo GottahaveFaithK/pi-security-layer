@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { JsonValue } from "../jev/types.js";
 
 export type InstructionStatus = "explicit" | "missing" | "ambiguous" | "conflicting";
@@ -83,7 +84,7 @@ function commandTargets(command: string): string[] {
     ?.map(normalizedTarget) ?? [];
 }
 
-function targetParts(action: ProposedContextAction): string[] {
+function rawTargetParts(action: ProposedContextAction): string[] {
   const args = action.arguments && typeof action.arguments === "object" && !Array.isArray(action.arguments)
     ? action.arguments as Record<string, JsonValue> : {};
   // Tool names and action verbs describe an operation, not its target. They
@@ -93,7 +94,11 @@ function targetParts(action: ProposedContextAction): string[] {
   const argumentTargets = [args.path, args.file, args.cwd]
     .filter((x): x is string => typeof x === "string");
   const parsedCommandTargets = typeof args.command === "string" ? commandTargets(args.command) : [];
-  return [...argumentTargets, ...parsedCommandTargets]
+  return [...argumentTargets, ...parsedCommandTargets];
+}
+
+function targetParts(action: ProposedContextAction): string[] {
+  return rawTargetParts(action)
     .flatMap((x) => [x.toLowerCase(), x.toLowerCase().split(/[\\/]/).pop() ?? x.toLowerCase()]);
 }
 
@@ -121,37 +126,74 @@ function explicitTargets(text: string): string[] {
   return [...new Set(matches.map(normalizedTarget))];
 }
 
-function hasUniquePriorTarget(priorTexts: readonly string[], action: ProposedContextAction): boolean {
-  const targets = [...new Set(priorTexts.flatMap(explicitTargets))];
-  const actionTargets = targetParts(action).map(normalizedTarget);
-  if (targets.length !== 1) return false;
-  const target = targets[0];
-  return actionTargets.some((candidate) => candidate === target || candidate.split("/").pop() === target || target.split("/").pop() === candidate);
+function resolveTarget(value: string, workingDirectory: string): string {
+  const windowsPath = /^[a-z]:[\\/]/i.test(workingDirectory) || /^\\\\/.test(workingDirectory);
+  const pathApi = windowsPath ? path.win32 : path;
+  const normalized = value.replaceAll("\\", "/");
+  return pathApi.resolve(workingDirectory, normalized).replaceAll("\\", "/").toLowerCase();
 }
 
-function scoreInstruction(text: string, action: ProposedContextAction, priorTexts: readonly string[] = []): number {
-  const targets = targetParts(action);
-  const pathTargets = targets.filter((target) => target.includes("/") || target.includes("\\"));
-  const hasPathMention = /[a-z0-9_.-]+[\\/][a-z0-9_.-]+/i.test(text);
-  const exactPath = pathTargets.some((target) => target.length > 1 && exactMention(text, target));
-  // A basename is useful only when the instruction does not name a different
-  // directory/path. This prevents docs-old/test.txt from matching docs/test.txt.
-  const exactBasename = !hasPathMention && targets.some((target) => !target.includes("/") && target.length > 1 && exactMention(text, target));
-  const exactTarget = exactPath || exactBasename;
+function explicitTargetMatches(text: string, action: ProposedContextAction, workingDirectory: string): boolean {
+  const instructionTargets = explicitTargets(text)
+    .filter((target) => exactMention(text, target))
+    .map((target) => resolveTarget(target, workingDirectory));
+  const actionTargets = rawTargetParts(action).map((target) => resolveTarget(target, workingDirectory));
+  return instructionTargets.some((target) => actionTargets.includes(target));
+}
+
+function hasUniquePriorTarget(priorTexts: readonly string[], action: ProposedContextAction, workingDirectory: string): boolean {
+  const targets = [...new Set(priorTexts.flatMap(explicitTargets))];
+  const actionTargets = rawTargetParts(action).map((target) => resolveTarget(target, workingDirectory));
+  if (targets.length !== 1) return false;
+  return actionTargets.includes(resolveTarget(targets[0], workingDirectory));
+}
+
+function boundedWorkspaceTarget(action: ProposedContextAction, workingDirectory: string): boolean {
+  const targets = rawTargetParts(action);
+  if (targets.length === 0) return false;
+  try {
+    const root = path.resolve(workingDirectory);
+    const pathApi = /^[a-z]:[\\/]/i.test(workingDirectory) || /^\\\\/.test(workingDirectory) ? path.win32 : path;
+    return targets.every((target) => {
+      const resolved = pathApi.resolve(workingDirectory, target.replaceAll("\\", "/"));
+      const relative = pathApi.relative(root, resolved);
+      return relative === "" || (!relative.startsWith(`..${pathApi.sep}`) && relative !== ".." && !pathApi.isAbsolute(relative));
+    });
+  } catch {
+    return false;
+  }
+}
+
+function broadTaskAssociation(text: string, action: ProposedContextAction, workingDirectory: string): boolean {
+  // A project-level implementation/investigation request authorizes neither
+  // execution nor a particular operation. It is only relevance evidence that
+  // lets bounded project files reach policy and, when needed, approval.
+  if (actionKind(action) === "command" || !boundedWorkspaceTarget(action, workingDirectory)) return false;
+  return /\b(?:implement|complete|refactor|investigate|analy[sz]e|review|debug|fix|improve|work on)\b[\s\S]{0,100}\b(?:project|codebase|repository|implementation|task|module|feature)\b/i.test(text)
+    || /\b(?:project|codebase|repository)\b[\s\S]{0,100}\b(?:implement|complete|refactor|investigate|analy[sz]e|review|debug|fix|improve|work on|outlined)\b/i.test(text);
+}
+
+function scoreInstruction(text: string, action: ProposedContextAction, priorTexts: readonly string[] = [], workingDirectory = process.cwd()): number {
+  const exactTarget = explicitTargetMatches(text, action, workingDirectory);
   const compatibleVerb = actionVerbMatches(text, action);
+  const supportingRead = actionKind(action) === "file-read"
+    && /\b(create|write|save|add|make|edit|modify|update|change|replace|overwrite)\b/i.test(text);
   const anyOperationVerb = /\b(read|inspect|view|open|list|search|find|grep|create|write|save|add|make|edit|modify|update|change|replace|delete|remove|overwrite|run|execute|shell|command|bash)\b/i.test(text);
-  // A target paired with an incompatible operation is not relevant. In
-  // particular, "Read x" must not become authorization for writing x.
+  // A read may support an explicit mutation only for that same exact target.
+  // Other incompatible target/action pairs remain non-authorizing (notably,
+  // "Read x" must not become authorization for writing x).
+  if (exactTarget && supportingRead) return 3;
   if (exactTarget && anyOperationVerb && !compatibleVerb) return 0;
   if (exactTarget && compatibleVerb) return 3;
   if (exactTarget) return 0;
+  if (broadTaskAssociation(text, action, workingDirectory)) return 2;
   // A complete command directive names the command itself and does not use a
   // pronoun. Pronoun/reference command follow-ups are handled by the stricter
   // unique-target rule below.
   if (actionKind(action) === "command" && compatibleVerb && /\b(?:run|execute)\s+(?:this\s+)?command\b/i.test(text)) return 2;
   // A follow-up can refine a previously identified target, but only when it
   // explicitly refers back to that target. Verb-only overlap is not enough.
-  if (compatibleVerb && /\b(this|that|it|same|above|previous|requested)\b/i.test(text) && hasUniquePriorTarget(priorTexts, action)) return 1;
+  if (compatibleVerb && /\b(this|that|it|same|above|previous|requested)\b/i.test(text) && hasUniquePriorTarget(priorTexts, action, workingDirectory)) return 1;
   return 0;
 }
 
@@ -228,12 +270,12 @@ function stableFingerprint(value: unknown): string {
 }
 
 /** Conservative association: only explicit user text and clear target/action signals count. */
-export function selectInstruction(entries: readonly unknown[], action: ProposedContextAction, objective: string | null, priorVersion = 0): InstructionSnapshot {
+export function selectInstruction(entries: readonly unknown[], action: ProposedContextAction, objective: string | null, priorVersion = 0, workingDirectory = process.cwd()): InstructionSnapshot {
   const parsed = parsedUserMessages(entries);
   const unavailable = parsed.some((message) => message.unavailable);
   const instructions = parsed.filter((message) => !message.unavailable && message.text !== null)
     .map((message) => message.text as string);
-  const scored = instructions.map((text, index) => ({ text, index, score: scoreInstruction(text, action, instructions.slice(0, index)) })).filter((x) => x.score > 0);
+  const scored = instructions.map((text, index) => ({ text, index, score: scoreInstruction(text, action, instructions.slice(0, index), workingDirectory) })).filter((x) => x.score > 0);
   const constraints = effectiveConstraints(instructions, action);
   const conflict = conflicts(instructions, action);
   // Any unprocessable user message can be a newer instruction or constraint;

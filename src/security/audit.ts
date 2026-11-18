@@ -29,6 +29,12 @@ export interface AuditRecord {
   /** Evidence for executor-owned helper processes, such as Windows tree termination. */
   processRole?: "target" | "tree-kill-helper";
   helperOutcome?: "created" | "failed";
+  taskId?: string;
+  approvalMode?: "once" | "scope";
+  approvalScopeId?: string;
+  approvalExpiresAt?: number;
+  scopeMatch?: boolean;
+  scopeMismatchReason?: string;
 }
 
 const SENSITIVE_KEY = /(token|secret|password|credential|api[_-]?key|authorization|cookie)/i;
