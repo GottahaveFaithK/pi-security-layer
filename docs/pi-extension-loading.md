@@ -2,11 +2,19 @@
 
 ## Supported workflow
 
-From the repository root, install the locked dependencies (`npm ci`), then run:
+From the repository root, install the locked dependencies (`npm ci`), configure the Jev API key, then run:
 
 ```sh
+cp .env.example .env
+# Edit .env and replace the placeholder with your TYPESAFE_API_KEY
 npm start -- --no-session
 ```
+
+The extension loads `.env` from the project root (based on the extension file's
+location), not from the shell's current directory. `.env` is ignored by Git.
+An already-set `TYPESAFE_API_KEY` environment variable takes precedence over the
+file. Keep the key private; never commit or paste it into logs/issues. If neither
+source provides a key, the Jev transport fails closed with a configuration error.
 
 This uses the project's pinned Pi **1.5.2**, not an arbitrary global `pi`:
 

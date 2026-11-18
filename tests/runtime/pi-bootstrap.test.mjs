@@ -11,6 +11,7 @@ import { startPi } from "../../scripts/start-pi.mjs";
 import { buildProject } from "../../scripts/build.mjs";
 import { checkCompilerInputs } from "../../scripts/check-compiler-inputs.mjs";
 import { writeArtifactManifest } from "../../scripts/security-artifacts.mjs";
+import { loadProjectEnv } from "../../scripts/load-project-env.mjs";
 
 const project = new URL("../../", import.meta.url);
 function fixture(t) {
@@ -23,6 +24,33 @@ function fixture(t) {
   }
   return root;
 }
+
+test("project .env loads from the supplied root without overriding process environment or logging secrets", t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "jev-project-env-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const secret = "fixture-only-not-a-real-key";
+  writeFileSync(path.join(dir, ".env"), `TYPESAFE_API_KEY=${secret}\n`);
+  const previous = process.env.TYPESAFE_API_KEY;
+  const logs = [];
+  const originalLog = console.log;
+  const originalError = console.error;
+  delete process.env.TYPESAFE_API_KEY;
+  console.log = (...args) => logs.push(args.join(" "));
+  console.error = (...args) => logs.push(args.join(" "));
+  try {
+    loadProjectEnv(dir);
+    assert.equal(process.env.TYPESAFE_API_KEY, secret);
+    process.env.TYPESAFE_API_KEY = "already-set-process-value";
+    loadProjectEnv(dir);
+    assert.equal(process.env.TYPESAFE_API_KEY, "already-set-process-value");
+    assert.equal(logs.join(" ").includes(secret), false);
+  } finally {
+    if (previous === undefined) delete process.env.TYPESAFE_API_KEY;
+    else process.env.TYPESAFE_API_KEY = previous;
+    console.log = originalLog;
+    console.error = originalError;
+  }
+});
 
 test("actual Pi 1.5.2 Jiti loader initializes the shipped compiled extension", async () => {
   const extension = await requireSecurityExtension(project);
