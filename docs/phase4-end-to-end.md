@@ -6,6 +6,8 @@ The extension replaces `read`, `write`, `edit`, and registers an extension-owned
 
 Bash constructs a deeply frozen execution descriptor containing session and call identity, exact command, controlled shell executable and flags, cwd, explicit minimal environment, transformations, timeout/deadline, cancellation, process-tree strategy, and a fingerprint. The descriptor is the sole input to `child_process.spawn()`. The controlled executor uses `/bin/bash --noprofile --norc -c` on Unix and the canonical, independently selected `C:\\Windows\\System32\\cmd.exe /d /s /c` on Windows when available. It does not trust inherited `SystemRoot`/`WINDIR` or temporary-directory variables as security anchors. It never uses `shell: true`, inherited startup variables, shell functions, or Pi's dynamic environment.
 
+Bash is not an OS sandbox
+
 ## Bash policy and approval
 
 - **Automatically allowed:** no arbitrary Bash command is independently safe. The normal dynamic Bash profile is consequential and requires evaluation and exact approval.
