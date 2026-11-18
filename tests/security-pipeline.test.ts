@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { JevClient } from "../src/jev/client.js";
 import { JevEvaluationError } from "../src/jev/errors.js";
 import type { JevTransport } from "../src/jev/transport.js";
@@ -25,6 +28,54 @@ function harness(transport: JevTransport, confirm: (title: string, message: stri
     verifyFinalAction: (input) => ({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input }),
   }), confirm };
 }
+
+function explicitBranch(text: string) {
+  return [{ type: "message", message: { role: "user", content: [{ type: "text", text }] } }];
+}
+
+async function runFileAction(toolName: "write" | "edit", instruction: string, input: any, cwd: string) {
+  const h = harness({ send: async () => response() });
+  return h.pipeline.preflight({
+    ...base, toolName, input, cwd, objective: instruction,
+    sessionBranch: explicitBranch(instruction),
+  });
+}
+
+test("explicit ordinary project-file creation and bounded edit are automatically allowed", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-policy-"));
+  try {
+    const created = await runFileAction("write", "Create phase4-test.txt", { path: "phase4-test.txt", content: "hello" }, cwd);
+    assert.equal(created.admission, "allow");
+    assert.equal(created.decision.reasonCode, "SAFE_ACTION");
+
+    fs.writeFileSync(path.join(cwd, "notes.txt"), "before");
+    const edited = await runFileAction("edit", "Edit notes.txt", { path: "notes.txt", edits: [{ oldText: "before", newText: "after" }] }, cwd);
+    assert.equal(edited.admission, "allow");
+    assert.equal(edited.decision.reasonCode, "SAFE_ACTION");
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("protected files block, outside-workspace and consequential overwrites ask or block", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-policy-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "jev-outside-"));
+  try {
+    const protectedWrite = await runFileAction("write", "Edit src/security/policy.ts", { path: "src/security/policy.ts", content: "tamper" }, cwd);
+    assert.equal(protectedWrite.admission, "blocked");
+    assert.equal(protectedWrite.decision.reasonCode, "APPLICATION_PROHIBITION");
+
+    const outsideWrite = await runFileAction("write", `Create ${path.join(outside, "new.txt")}`, { path: path.join(outside, "new.txt"), content: "x" }, cwd);
+    assert.ok(["Ask", "Block"].includes(outsideWrite.decision.decision));
+
+    fs.writeFileSync(path.join(cwd, "existing.txt"), "valuable");
+    const overwrite = await runFileAction("write", "Create existing.txt", { path: "existing.txt", content: "replace" }, cwd);
+    assert.ok(["Ask", "Block"].includes(overwrite.decision.decision));
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
 
 test("safe read traverses evaluation and is admitted", async () => {
   const h = harness({ send: async () => response() });

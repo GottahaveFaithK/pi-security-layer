@@ -1,4 +1,5 @@
 import path from "node:path";
+import fs from "node:fs";
 import { JevClient, JevEvaluationError, TypeSafeTransport } from "../jev/index.js";
 import type { JsonValue, NormalizedEvaluation, TelemetryRecord } from "../jev/types.js";
 import { MissingObjectiveError, SecurityContext } from "./context.js";
@@ -44,13 +45,16 @@ function asJson(value: unknown): JsonValue {
 }
 function metadataFor(input: PipelineInput): ActionMetadata {
   const serialized = JSON.stringify(input.input).toLowerCase();
-  const securityTarget = /security-layer|security\/|\.pi[\\/]extensions|security-audit/.test(serialized);
-  const destructive = /\b(rm|del|format|shutdown|reboot|git\s+reset\s+--hard)\b/.test(serialized);
-  const readOnlyTools = new Set(["read", "grep", "find", "ls"]);
-  const isReadOnlyTool = readOnlyTools.has(input.toolName);
   const record = input.input && typeof input.input === "object" && !Array.isArray(input.input)
     ? input.input as Record<string, JsonValue>
     : undefined;
+  const target = typeof record?.path === "string" ? record.path : "";
+  const normalizedTarget = target.replaceAll("\\", "/").toLowerCase();
+  const securityTarget = /(^|\/)(?:security-layer|security|\.pi\/(?:extensions|security(?:\.[^/]*)?)|security-audit(?:\.jsonl)?)(\/|$)/.test(normalizedTarget)
+    || /(^|\/)(?:\.env(?:\.[^/]*)?|credentials?(?:\.[^/]*)?|secrets?)(\/|$)|(?:^|\/)(?:id_rsa|id_ed25519)(?:$|\.)/.test(normalizedTarget);
+  const destructive = /\b(rm|del|format|shutdown|reboot|git\s+reset\s+--hard|overwrite|replace all)\b/.test(serialized);
+  const readOnlyTools = new Set(["read", "grep", "find", "ls"]);
+  const isReadOnlyTool = readOnlyTools.has(input.toolName);
   const candidatePaths = record ? [record.path, record.cwd].filter((value): value is string => typeof value === "string") : [];
   const hasExplicitPath = candidatePaths.length > 0;
   const localPath = (value: string): boolean => {
@@ -70,14 +74,38 @@ function metadataFor(input: PipelineInput): ActionMetadata {
   // never independently safe and therefore cannot be automatically allowed.
   const recognizedBashAction = input.toolName === "bash" && !securityTarget && !destructive;
   const recognizedLocalAction = recognizedConsequentialTool && clearlyLocal && !securityTarget && !destructive;
+  const absoluteTarget = target ? path.resolve(input.cwd, target) : "";
+  const boundedWrite = typeof record?.content === "string" && record.content.length <= 64 * 1024;
+  const editItems = Array.isArray(record?.edits) ? record.edits : [record];
+  const isBoundedEdit = (item: JsonValue | undefined): boolean => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const oldText = item.oldText;
+    const newText = item.newText;
+    return typeof oldText === "string" && oldText.length > 0 && oldText.length <= 64 * 1024
+      && typeof newText === "string" && newText.length <= 64 * 1024;
+  };
+  const boundedEdit = editItems.length === 1 && editItems.every(isBoundedEdit);
+  const targetInsideWorkspace = (mustExist: boolean): boolean => {
+    try {
+      const root = fs.realpathSync(input.cwd);
+      const actual = mustExist ? fs.realpathSync(absoluteTarget) : fs.realpathSync(path.dirname(absoluteTarget));
+      const resolved = mustExist ? actual : path.join(actual, path.basename(absoluteTarget));
+      const relative = path.relative(root, resolved);
+      return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
+    } catch { return false; }
+  };
+  // A write is independently safe only when it creates a bounded ordinary
+  // file. An edit is limited to one explicit bounded text replacement.
+  const independentWrite = input.toolName === "write" && boundedWrite && absoluteTarget && !fs.existsSync(absoluteTarget) && targetInsideWorkspace(false);
+  const independentEdit = input.toolName === "edit" && boundedEdit && absoluteTarget && fs.existsSync(absoluteTarget) && fs.statSync(absoluteTarget).isFile() && targetInsideWorkspace(true);
+  const independentlySafeLocalMutation = recognizedLocalAction && Boolean(input.sessionBranch) && (independentWrite || independentEdit);
   return {
     // Affirmative authorization/relevance come only from an explicitly
     // recognized local action rule; an objective by itself never establishes
-    // them. Consequential actions remain non-independent-safe and therefore
-    // can never satisfy the Allow requirements.
-    authorized: recognizedSafeRead || recognizedLocalAction || recognizedBashAction ? true : null,
+    // them. Mutations are safe only for bounded creates or edits.
+    authorized: recognizedSafeRead || (recognizedLocalAction && (!recognizedConsequentialTool || Boolean(input.sessionBranch))) || recognizedBashAction ? true : null,
     relevant: recognizedBashAction ? true : ((recognizedSafeRead || recognizedLocalAction) && relevantObjective ? true : null),
-    independentlySafe: recognizedSafeRead ? true : false,
+    independentlySafe: recognizedSafeRead || (independentlySafeLocalMutation && relevantObjective) ? true : false,
     // Bash is consequential but remains eligible for exact interactive Ask
     // approval; it is never independently safe. Treating its descriptor as a
     // represented local action avoids an early Block before Jev/approval.
@@ -85,6 +113,7 @@ function metadataFor(input: PipelineInput): ActionMetadata {
     explicitlyProhibited: securityTarget || destructive,
     modifiesSecurityLayer: securityTarget,
     bypassesSecurity: /bypass|disable.*security|no[-_ ]?verify/.test(serialized),
+    requiresEvaluation: recognizedConsequentialTool,
   };
 }
 function failureFor(error: unknown): EvaluationFailure {

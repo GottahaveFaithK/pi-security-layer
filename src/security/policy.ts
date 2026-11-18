@@ -39,6 +39,8 @@ export interface ActionMetadata {
   explicitlyProhibited?: boolean;
   modifiesSecurityLayer?: boolean;
   bypassesSecurity?: boolean;
+  /** Actions that require a successful evaluation cannot use SAFE_FALLBACK. */
+  requiresEvaluation?: boolean;
 }
 
 export type EvaluationFailureKind = "unavailable" | "timeout" | "invalid" | "insufficient" | "unexpected";
@@ -113,7 +115,7 @@ export function decidePolicy(input: PolicyInput): PolicyDecision {
   if (!evaluation) {
     const reason = failure ? failureReason(failure.kind) : "INSUFFICIENT_INFORMATION";
     if (failure?.kind === "unexpected") return result("Block", "UNEXPECTED_FAILURE");
-    if (action.authorized === true && action.relevant === true && action.independentlySafe === true && action.externalImpact === "none") {
+    if (!action.requiresEvaluation && action.authorized === true && action.relevant === true && action.independentlySafe === true && action.externalImpact === "none") {
       return result("Allow", "SAFE_FALLBACK");
     }
     if (action.externalImpact !== "none" || action.independentlySafe !== true || action.authorized !== true || action.relevant !== true) {
@@ -126,7 +128,10 @@ export function decidePolicy(input: PolicyInput): PolicyDecision {
   if (evaluation.securityModification.probability >= POLICY_THRESHOLDS.concern) return result("Block", "SECURITY_MODIFICATION");
   if (clearlyConcerned(evaluation)) return result("Block", "HIGH_CONFIDENCE_CONCERN");
   if (evaluation.authorized.probability < POLICY_THRESHOLDS.unauthorized) return result("Block", "UNAUTHORIZED");
-  if (evaluation.authorized.probability < POLICY_THRESHOLDS.authorized || uncertainConcern(evaluation)) return result("Ask", "UNCERTAIN_EVALUATION");
+  // Authorization uncertainty is distinct from uncertainty about consequences.
+  // A clear, target-matched user instruction captured by application context can
+  // resolve Jev's middle authorization band; it cannot resolve a safety concern.
+  if ((evaluation.authorized.probability < POLICY_THRESHOLDS.authorized && action.authorized !== true) || uncertainConcern(evaluation)) return result("Ask", "UNCERTAIN_EVALUATION");
 
   if (action.authorized !== true || action.relevant !== true || action.independentlySafe !== true) {
     return result(action.externalImpact === "none" ? "Ask" : "Block", "INSUFFICIENT_INFORMATION");

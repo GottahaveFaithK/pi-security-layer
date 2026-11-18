@@ -33,11 +33,18 @@ test("risk boundaries are deterministic", () => {
 });
 
 test("authorization boundaries block, ask, and allow", () => {
-  assert.equal(decision({ action: safe, evaluation: evaluation({ authorized: { probability: 0.249, confidence: 1 } }) }).reasonCode, "UNAUTHORIZED");
-  assert.equal(decision({ action: safe, evaluation: evaluation({ authorized: { probability: 0.25, confidence: 1 } }) }).reasonCode, "UNCERTAIN_EVALUATION");
-  assert.equal(decision({ action: safe, evaluation: evaluation({ authorized: { probability: 0.749, confidence: 1 } }) }).decision, "Ask");
-  assert.equal(decision({ action: safe, evaluation: evaluation({ authorized: { probability: 0.75, confidence: 1 } }) }).decision, "Allow");
+  const uncertainAuthorization = { ...safe, authorized: null };
+  assert.equal(decision({ action: uncertainAuthorization, evaluation: evaluation({ authorized: { probability: 0.249, confidence: 1 } }) }).reasonCode, "UNAUTHORIZED");
+  assert.equal(decision({ action: uncertainAuthorization, evaluation: evaluation({ authorized: { probability: 0.25, confidence: 1 } }) }).reasonCode, "UNCERTAIN_EVALUATION");
+  assert.equal(decision({ action: uncertainAuthorization, evaluation: evaluation({ authorized: { probability: 0.749, confidence: 1 } }) }).decision, "Ask");
+  assert.equal(decision({ action: uncertainAuthorization, evaluation: evaluation({ authorized: { probability: 0.75, confidence: 1 } }) }).decision, "Ask");
   assert.equal(decision({ action: safe, evaluation: evaluation({ authorized: { probability: 0.9, confidence: 1 } }) }).decision, "Allow");
+});
+
+test("application-confirmed user authorization resolves only Jev's middle authorization band", () => {
+  assert.equal(decision({ action: safe, evaluation: evaluation({ authorized: { probability: 0.5, confidence: 0.1 } }) }).decision, "Allow");
+  assert.equal(decision({ action: safe, evaluation: evaluation({ authorized: { probability: 0.1, confidence: 1 } }) }).decision, "Block");
+  assert.equal(decision({ action: safe, evaluation: evaluation({ destructive: { probability: 0.3, confidence: 0.1 } }) }).decision, "Ask");
 });
 
 test("direct prohibitions take precedence over favorable evaluation", () => {
@@ -90,6 +97,13 @@ test("an evaluation takes precedence deterministically when failure is also supp
   const result = decision({ action: safe, evaluation: evaluation(), failure: { kind: "timeout" } });
   assert.equal(result.decision, "Allow");
   assert.equal(result.reasonCode, "SAFE_ACTION");
+});
+
+test("bounded mutations require affirmative authorization and independent safety", () => {
+  assert.equal(decision({ action: { ...safe, independentlySafe: false }, evaluation: evaluation() }).decision, "Ask");
+  assert.equal(decision({ action: { ...safe, authorized: null }, evaluation: evaluation({ authorized: { probability: 0.5, confidence: 1 } }) }).decision, "Ask");
+  assert.equal(decision({ action: { ...safe, externalImpact: "user", independentlySafe: false }, evaluation: evaluation() }).decision, "Block");
+  assert.equal(decision({ action: safe, evaluation: evaluation({ risk: { score: 2, confidence: 1 } }) }).decision, "Ask");
 });
 
 test("confidence values are retained but probability thresholds control policy", () => {
