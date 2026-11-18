@@ -19,15 +19,17 @@ interface ParsedUserMessage { text: string | null; unavailable: boolean }
 
 function parseUserMessage(entry: unknown): ParsedUserMessage | null {
   const item = entry as { type?: unknown; message?: { role?: unknown; content?: unknown } };
-  // Non-message branch entries (for example tool results) are not instruction
-  // sources. Once an entry claims to be a message, however, malformed shape is
-  // observable unavailable context and must not be silently ignored: doing so
-  // could preserve stale authorization from an earlier user message.
+  // Non-message branch entries are not instruction sources. Unknown or
+  // malformed message identities remain unavailable context: they could hide
+  // a newer user instruction or constraint.
   if (item?.type !== "message") return null;
   const message = item.message;
-  if (!message || typeof message !== "object" || !["user", "assistant", "tool"].includes(message.role as string)) {
-    return { text: null, unavailable: true };
-  }
+  if (!message || typeof message !== "object") return { text: null, unavailable: true };
+  // Check roles before content. Assistant thinking/toolCall blocks and Pi's
+  // toolResult messages need not contain instruction text and cannot invalidate
+  // a user instruction. Retain the legacy tool role as non-instruction too.
+  if (["assistant", "toolResult", "tool"].includes(message.role as string)) return null;
+  if (message.role !== "user") return { text: null, unavailable: true };
   const content = message.content;
   let text: string | null = null;
   if (typeof content === "string") {
@@ -47,10 +49,7 @@ function parseUserMessage(entry: unknown): ParsedUserMessage | null {
   // Oversized or malformed user content is observable context, not something
   // that can be silently discarded while an older authorization remains live.
   if (normalized.length > 8192 || !normalized) return { text: null, unavailable: true };
-  // Assistant/tool messages with valid content are structurally valid but are
-  // not user instructions. Returning null keeps them out of selection while
-  // still allowing malformed message-shaped entries to fail closed above.
-  return message.role === "user" ? { text: normalized, unavailable: false } : null;
+  return { text: normalized, unavailable: false };
 }
 
 function parsedUserMessages(entries: readonly unknown[]): ParsedUserMessage[] {

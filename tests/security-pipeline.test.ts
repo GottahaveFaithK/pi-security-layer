@@ -35,6 +35,35 @@ test("safe read traverses evaluation and is admitted", async () => {
   assert.equal(h.records.at(-1).status, "executed");
 });
 
+test("package read with Pi assistant and toolResult messages reaches evaluation", async () => {
+  const request = "read package.json and explain what it does to me";
+  const records: any[] = [];
+  let evaluations = 0;
+  const pipeline = new SecurityPipeline({
+    client: new JevClient({ send: async () => { evaluations++; return response(); } }),
+    audit: async (record) => { records.push(record); },
+    approvalSupported: true,
+    verifyFinalAction: (input) => ({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input }),
+  });
+  const input = {
+    ...base,
+    input: { path: "package.json" },
+    objective: request,
+    sessionBranch: [
+      { type: "message", message: { role: "user", content: [{ type: "text", text: request }] } },
+      { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "prior-read", name: "read", arguments: { path: "package.json" } }] } },
+      { type: "message", message: { role: "toolResult", toolCallId: "prior-read", toolName: "read", content: [{ type: "text", text: "{}" }], isError: false } },
+      { type: "message", message: { role: "assistant", content: [{ type: "thinking", thinking: "Inspect the requested file." }, { type: "toolCall", id: base.toolCallId, name: "read", arguments: { path: "package.json" } }] } },
+    ],
+  };
+  const result = await pipeline.preflight(input);
+  assert.equal(evaluations, 1);
+  assert.equal(result.admission, "allow");
+  assert.equal(result.decision.reasonCode, "SAFE_ACTION");
+  assert.deepEqual(records.map((record) => record.status), ["attempted", "evaluated"]);
+  assert.equal(pipeline.isAdmissionValid(input, result.actionFingerprint!, input.sessionBranch), true);
+});
+
 test("Allow fails closed when final action verification changes the input", async () => {
   const records: any[] = [];
   const pipeline = new SecurityPipeline({

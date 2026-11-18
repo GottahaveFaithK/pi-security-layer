@@ -101,6 +101,46 @@ test("extracts only explicit user text", () => {
   ]), ["Read x"]);
 });
 
+const packageRequest = "read package.json and explain what it does to me";
+const packageUser = { type: "message", message: { role: "user", content: [{ type: "text", text: packageRequest }] } };
+const packageRead = { toolName: "read", arguments: { path: "package.json" } };
+const packageToolCall = { type: "toolCall", id: "package-read", name: "read", arguments: packageRead.arguments };
+
+for (const [name, messages] of [
+  ["the exact user request", []],
+  ["an assistant toolCall without text", [{ role: "assistant", content: [packageToolCall] }]],
+  ["assistant thinking and toolCall blocks", [{ role: "assistant", content: [{ type: "thinking", thinking: "Inspect the requested file." }, packageToolCall] }]],
+  ["a Pi toolResult", [{ role: "toolResult", toolCallId: "package-read", toolName: "read", content: [{ type: "text", text: "{}" }], isError: false }]],
+  ["a legacy tool message", [{ role: "tool", content: [{ type: "text", text: "{}" }] }]],
+  ["non-instruction messages with unavailable text", [{ role: "assistant" }, { role: "toolResult", content: [] }]],
+] as const) {
+  test(`preserves the matching package read instruction with ${name}`, () => {
+    const branch = [packageUser, ...messages.map((message) => ({ type: "message", message }))];
+    assert.deepEqual(explicitUserInstructions(branch), [packageRequest]);
+    assert.equal(substantiveObjective(branch), packageRequest);
+    const result = selectInstruction(branch, packageRead, packageRequest);
+    assert.equal(result.status, "explicit");
+    assert.equal(result.relevance, "clear");
+    assert.equal(result.currentInstruction, packageRequest);
+    assert.deepEqual(result.effectiveConstraints, []);
+    assert.equal(result.fingerprint, selectInstruction([packageUser], packageRead, packageRequest).fingerprint);
+    assert.deepEqual(explicitUserInstructions(branch.slice(1)), []);
+  });
+}
+
+test("malformed or unavailable user text still invalidates a matching package read", () => {
+  for (const content of [undefined, { malformed: true }, [], [{ type: "text", text: 42 }], [{ type: "toolCall" }], "", "x".repeat(8193)]) {
+    const result = selectInstruction([
+      packageUser,
+      { type: "message", message: { role: "assistant", content: [packageToolCall] } },
+      { type: "message", message: { role: "user", content } },
+    ], packageRead, packageRequest);
+    assert.equal(result.status, "ambiguous");
+    assert.equal(result.relevance, "ambiguous");
+    assert.equal(result.currentInstruction, null);
+  }
+});
+
 test("latest relevant refinement wins even when its verb is different", () => {
   const result = selectInstruction([
     { type: "message", message: { role: "user", content: "Create docs/test.txt" } },
