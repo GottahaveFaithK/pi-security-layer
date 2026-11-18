@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import securityLayer, { createToolCallHandler, SUPPORTED_TOOLS } from "../.pi/extensions/security-layer.js";
+import securityLayer, { createToolCallHandler, SUPPORTED_TOOLS } from "../src/security/pi-extension.js";
 
 function fakePi() {
   const handlers = new Map<string, Function>();

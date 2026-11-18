@@ -1,5 +1,11 @@
 # Phase 1 Pi Security Layer
 
+> Historical Phase 1 design and smoke-test notes, not the current policy or
+> startup procedure. For the current Pi 1.5.2 compiled extension, use
+> `npm start -- --no-session`; see [build and startup](pi-extension-loading.md).
+> The Phase 1 marker policy and raw-argument audit description below do not
+> describe the current Phase 4 security implementation.
+
 ## Scope
 
 This is a small, temporary interception layer for the installed Pi version

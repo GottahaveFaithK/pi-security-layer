@@ -1,15 +1,18 @@
 {
   "type": "module",
   "scripts": {
-    "build": "tsc",
-    "test": "npm run build && node --test \"dist/tests/**/*.test.js\"",
+    "build": "node scripts/build.mjs",
+    "check:inputs": "node scripts/check-compiler-inputs.mjs",
+    "start": "node scripts/start-pi.mjs",
+    "test:bootstrap": "node --test tests/runtime/*.test.mjs",
+    "test": "npm run build && node --test \"dist/tests/**/*.test.js\" && npm run test:bootstrap",
     "test:live": "npm run build && node --test dist/live-test/live-smoke.test.js"
   },
   "dependencies": {
     "@typesafe-ai/sdk": "^0.7.0"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "^1.1.0",
+    "@earendil-works/pi-coding-agent": "1.5.2",
     "@types/node": "^26.6.6",
     "typescript": "^7.0.2"
   }
