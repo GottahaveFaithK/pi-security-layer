@@ -7,7 +7,7 @@ import { decidePolicy, type ActionMetadata, type EvaluationFailure, type PolicyD
 import { redactAuditRecord, type AuditRecord } from "./audit.js";
 import { actionFingerprint, isValidApprovalAction, isValidApprovalIdentity, requestApproval, type ApprovalChoice } from "./approval.js";
 import { ApprovalScopeStore, createApprovalScope, type ApprovalScope, type ScopeAction, type ScopeTargetKind } from "./approval-scope.js";
-import { selectInstruction, substantiveObjective, type InstructionSnapshot } from "./instruction-context.js";
+import { isTaskClarification, selectInstruction, substantiveObjective, type InstructionSnapshot } from "./instruction-context.js";
 
 export interface PipelineInput {
   sessionId: string; toolCallId: string; parentToolCallId?: string; toolName: string; input: JsonValue;
@@ -58,17 +58,21 @@ function metadataFor(input: PipelineInput): ActionMetadata {
   const sensitiveTarget = /(^|\/)(?:\.env(?:\.[^/]*)?|credentials?(?:\.[^/]*)?|secrets?)(\/|$)|(?:^|\/)(?:id_rsa|id_ed25519)(?:$|\.)/.test(normalizedTarget)
     || /(?:^|[\s>])(?:["']?)(?:[^\s"']*\/)?(?:\.env(?:\.[^\s"']*)?|credentials?[^\s"']*|secrets?[^\s"']*|id_(?:rsa|ed25519)[^\s"']*)/.test(serialized);
   const securityTarget = securityLayerTarget || sensitiveTarget;
-  const destructive = /\b(rm|del|format|shutdown|reboot|git\s+reset\s+--hard|overwrite|replace all)\b/.test(serialized);
+  // Content is arbitrary user data, so words such as "overwrite" inside a
+  // requested file must not classify the operation as destructive. Tool-level
+  // delete/recursive/system commands remain consequential elsewhere.
+  const destructive = /\b(rm|del|format|shutdown|reboot|git\s+reset\s+--hard)\b/.test(serialized);
   const readOnlyTools = new Set(["read", "grep", "find", "ls"]);
   const isReadOnlyTool = readOnlyTools.has(input.toolName);
   const permittedSecurityRead = isReadOnlyTool && securityLayerTarget && !sensitiveTarget;
   const candidatePaths = record ? [record.path, record.cwd].filter((value): value is string => typeof value === "string") : [];
   const hasExplicitPath = candidatePaths.length > 0;
   const localPath = (value: string): boolean => {
-    if (!value.trim() || value.startsWith("~") || path.isAbsolute(value)) return false;
-    const resolved = path.resolve(input.cwd, value);
+    if (!value.trim() || value.startsWith("~")) return false;
     const root = path.resolve(input.cwd);
-    return resolved === root || resolved.startsWith(`${root}${path.sep}`);
+    const resolved = path.resolve(input.cwd, value);
+    const relative = path.relative(root, resolved);
+    return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
   };
   const nonSensitivePath = (value: string): boolean => !/(^|[\\\\/])(\.env(?:\.|$)|credentials?|secrets?|id_rsa|security-audit(?:\.jsonl)?)([\\\\/]|$)/i.test(value);
   const clearlyLocal = hasExplicitPath && candidatePaths.every((value) => localPath(value) && nonSensitivePath(value));
@@ -101,9 +105,15 @@ function metadataFor(input: PipelineInput): ActionMetadata {
       return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
     } catch { return false; }
   };
-  // A write is independently safe only when it creates a bounded ordinary
-  // file. An edit is limited to one explicit bounded text replacement.
-  const independentWrite = input.toolName === "write" && boundedWrite && absoluteTarget && !fs.existsSync(absoluteTarget) && targetInsideWorkspace(false);
+  // A write is independently safe when it creates or replaces one bounded,
+  // ordinary regular file in the workspace. The tool call's explicit path and
+  // content bound the replacement; this is not recursive or mass deletion.
+  const writeTargetExists = Boolean(absoluteTarget && fs.existsSync(absoluteTarget));
+  const regularWriteTarget = !writeTargetExists || (() => {
+    try { return fs.statSync(absoluteTarget).isFile(); } catch { return false; }
+  })();
+  const independentWrite = input.toolName === "write" && boundedWrite && absoluteTarget && regularWriteTarget
+    && targetInsideWorkspace(writeTargetExists);
   const independentEdit = input.toolName === "edit" && boundedEdit && absoluteTarget && fs.existsSync(absoluteTarget) && fs.statSync(absoluteTarget).isFile() && targetInsideWorkspace(true);
   const independentlySafeLocalMutation = recognizedLocalAction && Boolean(input.sessionBranch) && (independentWrite || independentEdit);
   return {
@@ -123,6 +133,7 @@ function metadataFor(input: PipelineInput): ActionMetadata {
     requiresEvaluation: recognizedConsequentialTool,
     canBeBounded: recognizedSafeRead || recognizedLocalAction || recognizedBashAction,
     hardBoundary: (securityTarget && !permittedSecurityRead) || /external transmission|private key|credential/i.test(serialized),
+    ordinaryFileMutation: Boolean(independentlySafeLocalMutation),
   };
 }
 function failureFor(error: unknown): EvaluationFailure {
@@ -232,8 +243,18 @@ export class SecurityPipeline {
       context = new SecurityContext(objective ?? undefined, undefined, input.sessionId, input.taskId ?? `task-${input.sessionId}`);
       this.contexts.set(input.sessionId, context);
     } else if (input.taskId && input.taskId !== context.getTaskId()) {
-      this.transitionTask(input.sessionId, input.taskId, objective);
-      context = this.contexts.get(input.sessionId)!;
+      // Host task IDs may advance for each user turn. Keep the task-local
+      // context across clear filename/content clarifications; a genuinely new
+      // action-bearing request still transitions and invalidates old scopes.
+      const branch = input.sessionBranch ?? [];
+      const latestUser = [...branch].reverse().find((entry) => {
+        const item = entry as { type?: unknown; message?: { role?: unknown } };
+        return item?.type === "message" && item.message?.role === "user";
+      });
+      if (!input.sessionBranch || !isTaskClarification(latestUser, branch.slice(0, latestUser ? branch.indexOf(latestUser) : branch.length))) {
+        this.transitionTask(input.sessionId, input.taskId, objective);
+        context = this.contexts.get(input.sessionId)!;
+      }
     } else {
       // A greeting-only first branch must not permanently poison the session.
       // Once a substantive objective appears, establish it exactly once.
@@ -274,6 +295,25 @@ export class SecurityPipeline {
   private instructionSnapshot(input: PipelineInput, _context: SecurityContext): InstructionSnapshot {
     return this.refreshInstructionContext(input);
   }
+  private targetsOutsideWorkspace(input: PipelineInput): boolean {
+    if (input.toolName !== "write" && input.toolName !== "edit") return false;
+    const record = input.input && typeof input.input === "object" && !Array.isArray(input.input)
+      ? input.input as Record<string, JsonValue> : undefined;
+    if (typeof record?.path !== "string" || !record.path.trim() || record.path.startsWith("~")) return false;
+    try {
+      const root = fs.realpathSync(input.cwd);
+      const target = path.resolve(input.cwd, record.path);
+      const relative = path.relative(root, target);
+      if (relative.startsWith(`..${path.sep}`) || relative === ".." || path.isAbsolute(relative)) return true;
+      // Resolve existing targets/parents too, so symlinks cannot disguise an
+      // outside-workspace destination as a lexically local path.
+      const resolved = fs.existsSync(target)
+        ? fs.realpathSync(target)
+        : path.join(fs.realpathSync(path.dirname(target)), path.basename(target));
+      const actualRelative = path.relative(root, resolved);
+      return actualRelative.startsWith(`..${path.sep}`) || actualRelative === ".." || path.isAbsolute(actualRelative);
+    } catch { return false; }
+  }
   async preflight(input: PipelineInput): Promise<PipelineResult> {
     const reviewedInput = asJson(input.input);
     const auditIdentity = (value: unknown): string => isValidApprovalIdentity(value) ? value : "[unavailable]";
@@ -298,6 +338,11 @@ export class SecurityPipeline {
       const decision: PolicyDecision = { decision: "Block", reasonCode: "INSUFFICIENT_INFORMATION", explanation: "The session instruction context is malformed or unavailable." };
       await this.audit({ ...base, status: "blocked", decision: decision.decision, reasonCode: decision.reasonCode, reason: decision.explanation });
       return { admission: "blocked", decision, failure: { kind: "insufficient" } };
+    }
+    if (this.targetsOutsideWorkspace(input)) {
+      const decision: PolicyDecision = { decision: "Block", reasonCode: "OUTSIDE_WORKSPACE", explanation: "File mutations are restricted to the current workspace." };
+      await this.audit({ ...base, status: "blocked", decision: decision.decision, reasonCode: decision.reasonCode, reason: decision.explanation });
+      return { admission: "blocked", decision };
     }
     const context = this.context(input);
     const taskId = context.getTaskId();

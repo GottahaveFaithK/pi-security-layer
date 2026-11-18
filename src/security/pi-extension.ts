@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext, ToolCallEvent, ToolExecutionEndEve
 import { createEditToolDefinition, createReadToolDefinition, createWriteToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createFileAuditWriter } from "./audit.js";
 import { extractObjective, SecurityPipeline } from "./pipeline.js";
+import { isTaskClarification } from "./instruction-context.js";
 import { createSecurityWrappedTool } from "./tool-override.js";
 import { createControlledBashTool } from "./bash-tool.js";
 
@@ -47,12 +48,15 @@ export default function securityLayer(pi: ExtensionAPI): void {
     const sessionId = ctx.sessionManager.getSessionId();
     pipeline.startTask(sessionId, `task-${sessionId}-${++taskSequence}`);
   });
-  // Pi has no dedicated task-transition event. Treat each new user-started
-  // agent run as a task boundary; tool follow-up runs do not reset the task.
+  // Pi has no dedicated task-transition event. New user requests start a new
+  // task, except a narrowly evidenced filename/content clarification of one
+  // pending file request. Tool follow-up runs do not reset task-local scopes.
   pi.on("before_agent_start", (event, ctx) => {
     if (event.messageType !== "user") return;
     const sessionId = ctx.sessionManager.getSessionId();
-    const objective = extractObjective(ctx.sessionManager.getBranch());
+    const branch = ctx.sessionManager.getBranch();
+    if (isTaskClarification(event.prompt, branch)) return;
+    const objective = extractObjective(branch);
     pipeline.transitionTask(sessionId, `task-${sessionId}-${++taskSequence}`, objective);
   });
   pi.on("session_shutdown", (_event, ctx) => pipeline.invalidateSession(ctx.sessionManager.getSessionId()));

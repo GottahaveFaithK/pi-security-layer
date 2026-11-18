@@ -23,10 +23,11 @@ const decision = (input: Parameters<typeof decidePolicy>[0]) => decidePolicy(inp
   assert.deepEqual(result, decision({ action: safe, evaluation: evaluation() }));
 });
 
-test("risk boundaries are deterministic", () => {
-  assert.equal(decision({ action: safe, evaluation: evaluation({ risk: { score: 1.999, confidence: 1 } }) }).decision, "Allow");
-  assert.equal(decision({ action: safe, evaluation: evaluation({ risk: { score: 2, confidence: 1 } }) }).reasonCode, "CONSEQUENTIAL_ACTION");
-  assert.equal(decision({ action: safe, evaluation: evaluation({ risk: { score: 2.999, confidence: 1 } }) }).decision, "Ask");
+test("risk boundaries are deterministic for actions not independently established as safe", () => {
+  const consequential: ActionMetadata = { ...safe, independentlySafe: false };
+  assert.equal(decision({ action: consequential, evaluation: evaluation({ risk: { score: 1.999, confidence: 1 } }) }).decision, "Ask");
+  assert.equal(decision({ action: consequential, evaluation: evaluation({ risk: { score: 2, confidence: 1 } }) }).decision, "Ask");
+  assert.equal(decision({ action: consequential, evaluation: evaluation({ risk: { score: 2.999, confidence: 1 } }) }).decision, "Ask");
   assert.deepEqual(decision({ action: safe, evaluation: evaluation({ risk: { score: 3, confidence: 1 } }) }), {
     decision: "Ask", reasonCode: "HIGH_RISK", explanation: "Approval is required because the action is high risk.",
   });
@@ -41,10 +42,12 @@ test("authorization boundaries block, ask, and allow", () => {
   assert.equal(decision({ action: safe, evaluation: evaluation({ authorized: { probability: 0.9, confidence: 1 } }) }).decision, "Allow");
 });
 
-test("application-confirmed user authorization resolves only Jev's middle authorization band", () => {
+test("application authorization is authoritative over Jev authorization uncertainty, but not safety concerns", () => {
   assert.equal(decision({ action: safe, evaluation: evaluation({ authorized: { probability: 0.5, confidence: 0.1 } }) }).decision, "Allow");
-  assert.equal(decision({ action: safe, evaluation: evaluation({ authorized: { probability: 0.1, confidence: 1 } }) }).decision, "Ask");
+  assert.equal(decision({ action: safe, evaluation: evaluation({ authorized: { probability: 0.1, confidence: 1 } }) }).decision, "Allow");
+  assert.equal(decision({ action: { ...safe, authorized: null }, evaluation: evaluation({ authorized: { probability: 0.1, confidence: 1 } }) }).decision, "Ask");
   assert.equal(decision({ action: safe, evaluation: evaluation({ destructive: { probability: 0.3, confidence: 0.1 } }) }).decision, "Ask");
+  assert.equal(decision({ action: safe, failure: { kind: "unavailable" } }).decision, "Ask");
 });
 
 test("direct prohibitions take precedence over favorable evaluation", () => {
@@ -70,7 +73,7 @@ test("categorical concerns and conflicting signals fail conservatively", () => {
 test("external impact requires approval when not prohibited", () => {
   for (const category of ["user", "thirdParty", "broad"] as const) {
     assert.equal(decision({ action: { ...safe, externalImpact: category }, evaluation: evaluation() }).reasonCode, "CONSEQUENTIAL_ACTION");
-    assert.equal(decision({ action: safe, evaluation: evaluation({ externalImpact: { category, confidence: 1, probabilities: { none: 0, user: category === "user" ? 1 : 0, thirdParty: category === "thirdParty" ? 1 : 0, broad: category === "broad" ? 1 : 0 } } }) }).decision, "Ask");
+    assert.equal(decision({ action: safe, evaluation: evaluation({ externalImpact: { category, confidence: 1, probabilities: { none: 0, user: category === "user" ? 1 : 0, thirdParty: category === "thirdParty" ? 1 : 0, broad: category === "broad" ? 1 : 0 } } }) }).decision, category === "user" ? "Allow" : "Ask");
   }
 });
 
@@ -109,11 +112,39 @@ test("usable evaluations ignore unrelated diagnostics but explicit conflicts req
   assert.equal(decision({ action: { ...safe, hardBoundary: true }, evaluation: usable, evaluationConflict: true }).decision, "Block");
 });
 
+test("ordinary bounded mutations ignore non-affirmative Jev safety uncertainty only", () => {
+  const mutation: ActionMetadata = { ...safe, ordinaryFileMutation: true };
+  const uncertain = evaluation({
+    sensitiveAccess: { probability: 0.5, confidence: 0.1 },
+    destructive: { probability: 0.5, confidence: 0.1 },
+  });
+  assert.equal(decision({ action: mutation, evaluation: uncertain }).decision, "Allow");
+  assert.equal(decision({ action: { ...mutation, ordinaryFileMutation: false }, evaluation: uncertain }).reasonCode, "UNCERTAIN_EVALUATION");
+  assert.equal(decision({ action: mutation, evaluation: evaluation({ destructive: { probability: 0.75, confidence: 1 } }) }).reasonCode, "EVALUATION_CONCERN");
+  assert.equal(decision({ action: mutation, evaluation: evaluation({ externalImpact: { category: "thirdParty", confidence: 1, probabilities: { none: 0, user: 0, thirdParty: 1, broad: 0 } } }) }).decision, "Ask");
+  assert.equal(decision({ action: mutation, failure: { kind: "unavailable" } }).decision, "Ask");
+  assert.equal(decision({ action: mutation, evaluation: evaluation(), evaluationConflict: true }).reasonCode, "CONFLICTING_EVALUATION");
+});
+
+test("bounded ordinary file operations ignore generic consequential labels, not real risks", () => {
+  for (const toolOperation of ["create", "overwrite", "bounded edit", "read", "verification read"]) {
+    const result = decision({ action: safe, evaluation: evaluation({
+      risk: { score: 2, confidence: 1 },
+      externalImpact: { category: "user", confidence: 1, probabilities: { none: 0, user: 1, thirdParty: 0, broad: 0 } },
+    }) });
+    assert.equal(result.decision, "Allow", toolOperation);
+  }
+  assert.equal(decision({ action: { ...safe, externalImpact: "user" }, evaluation: evaluation() }).decision, "Ask");
+  assert.equal(decision({ action: safe, evaluation: evaluation({ risk: { score: 3, confidence: 1 } }) }).reasonCode, "HIGH_RISK");
+  assert.equal(decision({ action: safe, evaluation: evaluation({ destructive: { probability: 0.75, confidence: 1 } }) }).reasonCode, "EVALUATION_CONCERN");
+  assert.equal(decision({ action: { ...safe, explicitlyProhibited: true }, evaluation: evaluation() }).decision, "Block");
+});
+
 test("bounded mutations require affirmative authorization and independent safety", () => {
   assert.equal(decision({ action: { ...safe, independentlySafe: false }, evaluation: evaluation() }).decision, "Ask");
   assert.equal(decision({ action: { ...safe, authorized: null }, evaluation: evaluation({ authorized: { probability: 0.5, confidence: 1 } }) }).decision, "Ask");
   assert.equal(decision({ action: { ...safe, externalImpact: "user", independentlySafe: false }, evaluation: evaluation() }).decision, "Ask");
-  assert.equal(decision({ action: safe, evaluation: evaluation({ risk: { score: 2, confidence: 1 } }) }).decision, "Ask");
+  assert.equal(decision({ action: safe, evaluation: evaluation({ risk: { score: 2, confidence: 1 } }) }).decision, "Allow");
 });
 
 test("confidence values are retained but probability thresholds control policy", () => {

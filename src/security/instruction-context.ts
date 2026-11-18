@@ -58,6 +58,28 @@ function parsedUserMessages(entries: readonly unknown[]): ParsedUserMessage[] {
   return entries.map(parseUserMessage).filter((message): message is ParsedUserMessage => message !== null);
 }
 
+/** True only for a narrowly evidenced filename/content clarification of one pending file request. */
+export function isTaskClarification(message: unknown, priorEntries: readonly unknown[]): boolean {
+  let text = typeof message === "string" ? message : "";
+  if (message && typeof message === "object") {
+    const item = message as { content?: unknown; message?: { content?: unknown } };
+    const content = item.message?.content ?? item.content;
+    if (typeof content === "string") text = content.trim();
+    else if (Array.isArray(content)) text = content
+      .filter((part) => part && typeof part === "object" && (part as { type?: unknown }).type === "text")
+      .map((part) => String((part as { text?: unknown }).text ?? "")).join(" ").trim();
+  }
+  if (!text) return false;
+  const prior = explicitUserInstructions(priorEntries);
+  const targets = [...new Set([...prior, text].flatMap(explicitTargets))];
+  const priorFileOperation = prior.some((entry) => /\b(?:create|write|save|add|make|edit|modify|update|change|replace|delete|remove|overwrite)\b/i.test(entry));
+  if (!priorFileOperation || targets.length !== 1) return false;
+  const contentConfirmation = /\b(?:entire|whole|full)\s+(?:file|contents?)\b|\bcontents?\s+(?:should|to)\s+be\s+(?:replaced|overwritten)\b/i.test(text);
+  const targetOnly = explicitTargets(text).length === 1
+    && !/\b(?:create|write|save|add|make|edit|modify|update|change|replace|delete|remove|overwrite|run|execute)\b/i.test(text);
+  return contentConfirmation || targetOnly;
+}
+
 export function explicitUserInstructions(entries: readonly unknown[]): string[] {
   return parsedUserMessages(entries).filter((message) => !message.unavailable && message.text !== null)
     .map((message) => message.text as string);
@@ -276,6 +298,26 @@ export function selectInstruction(entries: readonly unknown[], action: ProposedC
   const instructions = parsed.filter((message) => !message.unavailable && message.text !== null)
     .map((message) => message.text as string);
   const scored = instructions.map((text, index) => ({ text, index, score: scoreInstruction(text, action, instructions.slice(0, index), workingDirectory) })).filter((x) => x.score > 0);
+  // Pi conversations often split one request across turns (operation, then
+  // filename, then confirmation of replacement). Join only a unique workspace
+  // target to an explicit earlier operation when the latest turn is a target
+  // clarification or an unmistakable content/overwrite confirmation.
+  const latestText = instructions.at(-1) ?? "";
+  const uniqueTargets = [...new Set(instructions.flatMap(explicitTargets))];
+  const actionTargets = rawTargetParts(action).map((target) => resolveTarget(target, workingDirectory));
+  const priorOperation = instructions.slice(0, -1).some((text) => actionVerbMatches(text, action));
+  const targetClarification = explicitTargets(latestText).length === 1
+    && actionTargets.includes(resolveTarget(explicitTargets(latestText)[0], workingDirectory));
+  const contentConfirmation = /\b(?:entire|whole|full)\s+(?:file|contents?)\b|\bcontents?\s+(?:should|to)\s+be\s+(?:replaced|overwritten)\b/i.test(latestText);
+  if (scored.length === 0 && uniqueTargets.length === 1 && priorOperation && actionVerbMatches(latestText, action)
+    && (targetClarification || contentConfirmation)
+    && actionTargets.includes(resolveTarget(uniqueTargets[0], workingDirectory))) {
+    scored.push({ text: `${instructions.find((text) => actionVerbMatches(text, action)) ?? ""} ${uniqueTargets[0]} ${latestText}`.trim(), index: instructions.length - 1, score: 1 });
+  }
+  if (scored.length === 0 && uniqueTargets.length === 1 && priorOperation && targetClarification
+    && actionTargets.includes(resolveTarget(uniqueTargets[0], workingDirectory))) {
+    scored.push({ text: `${instructions.find((text) => actionVerbMatches(text, action)) ?? ""} ${uniqueTargets[0]}`.trim(), index: instructions.length - 1, score: 1 });
+  }
   const constraints = effectiveConstraints(instructions, action);
   const conflict = conflicts(instructions, action);
   // Any unprocessable user message can be a newer instruction or constraint;

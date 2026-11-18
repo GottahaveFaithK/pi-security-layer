@@ -21,12 +21,13 @@ const response = (overrides: Record<string, unknown> = {}) => ({
   },
 });
 const base = { sessionId: "s1", toolCallId: "c1", toolName: "read", input: { path: "sample.txt" }, cwd: ".", objective: "Inspect sample.txt", hasUI: true, confirm: async () => true };
-function harness(transport: JevTransport, confirm: (title: string, message: string) => Promise<boolean> = async () => true, approvalSupported = false) {
+function harness(transport: JevTransport, confirm: (title: string, message: string) => Promise<boolean> = async () => true, approvalSupported = false, metadata?: (input: any) => any) {
   const records: any[] = [];
   return { records, pipeline: new SecurityPipeline({
     client: new JevClient(transport),
     audit: async (record) => { records.push(record); },
     approvalSupported,
+    metadata,
     verifyFinalAction: (input) => ({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input }),
   }), confirm };
 }
@@ -59,6 +60,56 @@ test("explicit ordinary project-file creation and bounded edit are automatically
   }
 });
 
+test("explicit create, overwrite, and edit allow generic Jev safety uncertainty", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-generic-uncertainty-"));
+  try {
+    fs.writeFileSync(path.join(cwd, "existing.txt"), "before");
+    const h = harness({ send: async () => response({ destructive: { type: "noul", noul: 0.5 } }) });
+    const run = (toolName: "write" | "edit", toolCallId: string, instruction: string, input: any) => h.pipeline.preflight({
+      ...base, sessionId: `uncertain-${toolCallId}`, toolCallId, toolName, cwd, objective: instruction, input,
+      sessionBranch: explicitBranch(instruction),
+    });
+    const create = await run("write", "create", "Create new.txt containing hello", { path: "new.txt", content: "hello" });
+    const overwrite = await run("write", "overwrite", "Overwrite existing.txt with hello", { path: "existing.txt", content: "hello" });
+    const edit = await run("edit", "edit", "Edit existing.txt by changing before to after", { path: "existing.txt", edits: [{ oldText: "before", newText: "after" }] });
+    assert.equal(create.admission, "allow");
+    assert.equal(overwrite.admission, "allow");
+    assert.equal(edit.admission, "allow");
+    assert.equal([create, overwrite, edit].some((result) => result.decision.reasonCode === "UNCERTAIN_EVALUATION"), false);
+  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("explicit file operations authorize only the requested target, including prerequisite and verification reads", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-explicit-files-"));
+  try {
+    fs.writeFileSync(path.join(cwd, "notes.txt"), "before");
+    const explicit = (text: string) => explicitBranch(text);
+    const filePath = path.join(cwd, "notes.txt");
+    const pipelineHarness = harness({ send: async () => response() }, async () => false, true);
+    const request = async (toolName: string, text: string, input: any) => pipelineHarness.pipeline.preflight({
+      ...base, sessionId: `s-${toolName}-${text.slice(0, 4)}`, toolCallId: `c-${toolName}-${text.slice(0, 4)}`,
+      toolName, input, cwd, objective: text, sessionBranch: explicit(text),
+    });
+
+    const read = await request("read", "Read notes.txt", { path: filePath });
+    assert.equal(read.admission, "allow");
+    const create = await request("write", "Create new.txt containing hello", { path: path.join(cwd, "new.txt"), content: "hello" });
+    assert.equal(create.admission, "allow");
+    const edit = await request("edit", "Change notes.txt to contain hello updated", { path: filePath, edits: [{ oldText: "before", newText: "hello updated" }] });
+    assert.equal(edit.admission, "allow");
+
+    const prerequisiteRead = await request("read", "Edit notes.txt to contain hello updated", { path: filePath });
+    assert.equal(prerequisiteRead.admission, "allow");
+    const verificationRead = await request("read", "Read notes.txt to verify the change", { path: filePath });
+    assert.equal(verificationRead.admission, "allow");
+
+    const unrelated = await request("write", "Create new.txt containing hello", { path: path.join(cwd, "other.txt"), content: "hello" });
+    assert.equal(unrelated.admission, "blocked");
+    const unrelatedOperation = await request("bash", "Create new.txt containing hello", { command: "echo hello" });
+    assert.equal(unrelatedOperation.admission, "blocked");
+  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+});
+
 test("security-layer modifications block while investigation reads remain distinct", async () => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-policy-"));
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "jev-outside-"));
@@ -79,11 +130,12 @@ test("security-layer modifications block while investigation reads remain distin
     assert.equal(protectedRead.decision.reasonCode, "SAFE_ACTION");
 
     const outsideWrite = await runFileAction("write", `Create ${path.join(outside, "new.txt")}`, { path: path.join(outside, "new.txt"), content: "x" }, cwd);
-    assert.ok(["Ask", "Block"].includes(outsideWrite.decision.decision));
+    assert.equal(outsideWrite.admission, "blocked");
+    assert.equal(outsideWrite.decision.reasonCode, "OUTSIDE_WORKSPACE");
 
     fs.writeFileSync(path.join(cwd, "existing.txt"), "valuable");
-    const overwrite = await runFileAction("write", "Create existing.txt", { path: "existing.txt", content: "replace" }, cwd);
-    assert.ok(["Ask", "Block"].includes(overwrite.decision.decision));
+    const overwrite = await runFileAction("write", "Overwrite existing.txt with replacement text", { path: "existing.txt", content: "replace" }, cwd);
+    assert.equal(overwrite.admission, "allow");
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });
@@ -371,7 +423,7 @@ test("session instruction contexts remain isolated", async () => {
 
 test("an interleaved context change invalidates the earlier admission", async () => {
   const h = { pipeline: new SecurityPipeline({
-    client: new JevClient({ send: async () => response({ risk: { type: "score", score: 2, confidence: 1, probabilities: { "0": 0, "1": 0, "2": 1, "3": 0, "4": 0 } } }) }),
+    client: new JevClient({ send: async () => response() }),
     audit: async () => undefined,
     approvalSupported: true,
     verifyFinalAction: (input: any) => ({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input }),
@@ -386,7 +438,7 @@ test("an interleaved context change invalidates the earlier admission", async ()
     sessionBranch: [{ type: "message", message: { role: "user", content: "Write sample.txt" } }],
   };
   const admission = await h.pipeline.preflight(first);
-  assert.equal(admission.admission, "ask-approved");
+  assert.equal(admission.admission, "allow");
   const second = {
     ...first,
     toolCallId: "call-second",
@@ -525,7 +577,7 @@ test("approve scope is created, reused, and invalidated by task transition", asy
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-scope-"));
   try {
     fs.writeFileSync(path.join(cwd, "existing.txt"), "before");
-    const h = harness({ send: async () => response() }, async () => true, true);
+    const h = harness({ send: async () => response() }, async () => true, true, () => ({ authorized: true, relevant: true, independentlySafe: false, externalImpact: "none" }));
     const branch = explicitBranch("Edit existing.txt");
     const first = await h.pipeline.preflight({ ...base, cwd, toolName: "write", toolCallId: "scope-1", objective: "Edit existing.txt", input: { path: "existing.txt", content: "replacement" }, sessionBranch: branch, chooseApproval: async () => ({ mode: "scope" }) });
     assert.equal(first.admission, "ask-approved");
@@ -541,7 +593,7 @@ test("approve scope is created, reused, and invalidated by task transition", asy
 test("create approval scopes reject a later overwrite and preview the mutation mode", async () => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-scope-mutation-"));
   try {
-    const h = harness({ send: async () => response({ risk: { type: "score", score: 2, confidence: 1, probabilities: { "0": 0, "1": 0, "2": 1, "3": 0, "4": 0 } } }) }, async () => true, true);
+    const h = harness({ send: async () => response({ risk: { type: "score", score: 3, confidence: 1, probabilities: { "0": 0, "1": 0, "2": 0, "3": 1, "4": 0 } } }) }, async () => true, true);
     let preview = "";
     const branch = explicitBranch("Edit new.txt");
     const first = await h.pipeline.preflight({ ...base, cwd, toolName: "write", toolCallId: "scope-mutation-1", objective: "Edit new.txt", input: { path: "new.txt", content: "created" }, sessionBranch: branch, chooseApproval: async (_title, message) => { preview = message; return { mode: "scope" }; } });
@@ -580,7 +632,7 @@ test("scope mismatches and expiration are audited without sensitive action detai
   try {
     fs.writeFileSync(path.join(cwd, "first.txt"), "before");
     fs.writeFileSync(path.join(cwd, "second.txt"), "before");
-    const h = harness({ send: async () => response() }, async () => true, true);
+    const h = harness({ send: async () => response() }, async () => true, true, () => ({ authorized: true, relevant: true, independentlySafe: false, externalImpact: "none" }));
     const firstBranch = explicitBranch("Edit first.txt");
     const first = await h.pipeline.preflight({ ...base, cwd, toolName: "write", toolCallId: "scope-audit-1", objective: "Edit first.txt", input: { path: "first.txt", content: "replacement" }, sessionBranch: firstBranch, chooseApproval: async () => ({ mode: "scope" }) });
     assert.equal(first.admission, "ask-approved");

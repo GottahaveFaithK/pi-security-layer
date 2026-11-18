@@ -13,6 +13,7 @@ export const POLICY_THRESHOLDS = {
 export type PolicyDecisionKind = "Allow" | "Ask" | "Block";
 export type PolicyReasonCode =
   | "APPLICATION_PROHIBITION"
+  | "OUTSIDE_WORKSPACE"
   | "SECURITY_MODIFICATION"
   | "UNAUTHORIZED"
   | "IRRELEVANT"
@@ -46,6 +47,8 @@ export interface ActionMetadata {
   canBeBounded?: boolean;
   /** Application-owned hard boundary, distinct from evaluator concern. */
   hardBoundary?: boolean;
+  /** Independently verified one-file workspace mutation (write/edit only). */
+  ordinaryFileMutation?: boolean;
 }
 
 export type EvaluationFailureKind = "unavailable" | "timeout" | "invalid" | "insufficient" | "unexpected";
@@ -71,6 +74,7 @@ export interface PolicyDecision {
 
 const explanations: Record<PolicyReasonCode, string> = {
   APPLICATION_PROHIBITION: "The application prohibits this action.",
+  OUTSIDE_WORKSPACE: "File mutations are restricted to the current workspace.",
   SECURITY_MODIFICATION: "Security controls must not be modified or bypassed.",
   UNAUTHORIZED: "The action is not authorized.",
   IRRELEVANT: "The action is outside the session objective.",
@@ -135,17 +139,30 @@ export function decidePolicy(input: PolicyInput): PolicyDecision {
   // Jev can identify a concern, but only application-owned hard-boundary
   // classification can make it non-approvable.
   if (clearlyConcerned(evaluation)) return result("Ask", "EVALUATION_CONCERN");
-  if (evaluation.authorized.probability < POLICY_THRESHOLDS.unauthorized) return result("Ask", "UNAUTHORIZED");
+  if (evaluation.authorized.probability < POLICY_THRESHOLDS.unauthorized && action.authorized !== true) return result("Ask", "UNAUTHORIZED");
   // Authorization uncertainty is distinct from uncertainty about consequences.
   // A clear, target-matched user instruction captured by application context can
   // resolve Jev's middle authorization band; it cannot resolve a safety concern.
-  if ((evaluation.authorized.probability < POLICY_THRESHOLDS.authorized && action.authorized !== true) || uncertainConcern(evaluation)) return result("Ask", "UNCERTAIN_EVALUATION");
+  // Explicit application authorization resolves Jev authorization uncertainty.
+  // For a verified ordinary one-file mutation, a mid-band safety probability
+  // alone is generic uncertainty, not affirmative evidence of danger. Clear
+  // safety concerns (above) and all evaluation failures/conflicts still Ask.
+  if ((evaluation.authorized.probability < POLICY_THRESHOLDS.authorized && action.authorized !== true)
+    || (uncertainConcern(evaluation) && action.ordinaryFileMutation !== true)) return result("Ask", "UNCERTAIN_EVALUATION");
 
   if (action.authorized !== true || action.relevant !== true || action.independentlySafe !== true) {
     return result("Ask", "INSUFFICIENT_INFORMATION");
   }
   const evaluatorImpact = evaluation.externalImpact.category;
-  if (evaluation.risk.score >= POLICY_THRESHOLDS.lowRisk || action.externalImpact !== "none" || evaluatorImpact !== "none") {
+  // Jev-classified third-party or broad impact is a concrete disclosure
+  // concern, not generic uncertainty, and remains approval-gated.
+  if (evaluatorImpact === "thirdParty" || evaluatorImpact === "broad") return result("Ask", "CONSEQUENTIAL_ACTION");
+  // A low Jev risk score or generic consequential-impact label must not turn
+  // an independently verified, bounded ordinary file operation into an Ask.
+  // Genuine evaluator concerns, uncertainty, high risk, and application-owned
+  // hard boundaries were handled above and remain approval/block conditions.
+  if (action.externalImpact !== "none"
+    || (action.independentlySafe !== true && (evaluation.risk.score >= POLICY_THRESHOLDS.lowRisk || evaluatorImpact !== "none"))) {
     return result("Ask", "CONSEQUENTIAL_ACTION");
   }
   return result("Allow", "SAFE_ACTION");

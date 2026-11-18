@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { explicitUserInstructions, selectInstruction, snapshotInstruction, substantiveObjective } from "../src/security/instruction-context.js";
+import { explicitUserInstructions, isTaskClarification, selectInstruction, snapshotInstruction, substantiveObjective } from "../src/security/instruction-context.js";
 
 test("selects the latest clear explicit instruction for a target", () => {
   const branch = [
@@ -33,6 +33,33 @@ test("recognizes conservative task-bearing objective verbs", () => {
   for (const text of ["Analyze the project", "Prepare a backup", "Investigate the failing test", "Review the implementation"]) {
     assert.equal(substantiveObjective([{ type: "message", message: { role: "user", content: text } }]), text);
   }
+});
+
+test("recognizes only bounded filename/content clarification turns", () => {
+  const prior = [
+    { type: "message", message: { role: "user", content: "Edit the file for the smoke test." } },
+  ];
+  assert.equal(isTaskClarification("The file is phase4-smoke-test.txt.", prior), true);
+  const withTarget = [...prior, { type: "message", message: { role: "user", content: "The file is phase4-smoke-test.txt." } }];
+  assert.equal(isTaskClarification("Yes, replace the entire contents.", withTarget), true);
+  assert.equal(isTaskClarification("Create unrelated.txt with a new report.", withTarget), false);
+  assert.equal(isTaskClarification("The file is another.txt.", withTarget), false);
+});
+
+test("joins operation, filename, and replacement confirmation across clarification turns", () => {
+  const branch = [
+    { type: "message", message: { role: "user", content: "Edit the file for the smoke test." } },
+    { type: "message", message: { role: "user", content: "The file is phase4-smoke-test.txt." } },
+    { type: "message", message: { role: "user", content: "Yes, replace the entire contents." } },
+  ];
+  const result = selectInstruction(branch, { toolName: "write", arguments: { path: "phase4-smoke-test.txt", content: "specified text" } }, null, 0, process.cwd());
+  assert.equal(result.status, "explicit");
+  assert.match(result.currentInstruction ?? "", /phase4-smoke-test\.txt/);
+
+  const unrelated = selectInstruction([...branch,
+    { type: "message", message: { role: "user", content: "Create unrelated.txt with a new report." } },
+  ], { toolName: "write", arguments: { path: "another.txt", content: "unrelated" } }, null, 0, process.cwd());
+  assert.notEqual(unrelated.status, "explicit");
 });
 
 test("requires one unique prior target for follow-up references", () => {
