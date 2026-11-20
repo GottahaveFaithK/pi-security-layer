@@ -39,6 +39,48 @@ export interface PipelineOptions {
 
 type ApprovalActionShape = { sessionId: string; toolCallId: string; toolName: string; cwd: string; input: JsonValue };
 
+function singleFileDeleteTarget(command: string): string | null {
+  const match = command.match(/^\s*(?:rm|del)\s+(?:--\s+)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;&|<>*?{}\[\]$`]+))\s*$/i);
+  return match ? (match[1] ?? match[2] ?? match[3] ?? null) : null;
+}
+
+function isOutsideWorkspacePath(cwd: string, target: string): boolean {
+  if (!target.trim() || target.startsWith("~")) return true;
+  try {
+    const root = fs.realpathSync(cwd);
+    const absolute = path.resolve(cwd, target);
+    const relative = path.relative(root, absolute);
+    if (relative.startsWith(`..${path.sep}`) || relative === ".." || path.isAbsolute(relative)) return true;
+    const resolved = fs.existsSync(absolute)
+      ? fs.realpathSync(absolute)
+      : path.join(fs.realpathSync(path.dirname(absolute)), path.basename(absolute));
+    const actualRelative = path.relative(root, resolved);
+    return actualRelative.startsWith(`..${path.sep}`) || actualRelative === ".." || path.isAbsolute(actualRelative);
+  } catch { return false; }
+}
+
+function bashOutputTargets(command: string): string[] {
+  const targets: string[] = [];
+  const redirection = />{1,2}\s*(?:"([^"]+)"|'([^']+)'|([^\s;&|<>]+))/g;
+  for (const match of command.matchAll(redirection)) targets.push(match[1] ?? match[2] ?? match[3]);
+  const tee = /(?:^|\|\s*)tee\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|<>]+))/g;
+  for (const match of command.matchAll(tee)) targets.push(match[1] ?? match[2] ?? match[3]);
+  const fileWriteCall = /\b(?:open|writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream)\s*\(\s*(?:"([^"]+)"|'([^']+)'|`([^`]+)`)/gi;
+  for (const match of command.matchAll(fileWriteCall)) targets.push(match[1] ?? match[2] ?? match[3]);
+  const pathlibWrite = /\bPath\s*\(\s*(?:"([^"]+)"|'([^']+)'|`([^`]+)`)/gi;
+  for (const match of command.matchAll(pathlibWrite)) {
+    if (/\.write_(?:text|bytes)\s*\(/i.test(command.slice(match.index ?? 0))) targets.push(match[1] ?? match[2] ?? match[3]);
+  }
+  const mutatingCommands = new Set(["cp", "mv", "copy", "move", "install", "mkdir", "touch", "truncate", "ln"]);
+  for (const segment of command.split(/(?:&&|\|\||[;|\n])/)) {
+    const tokens = segment.match(/"[^"]*"|'[^']*'|`[^`]*`|[^\s]+/g) ?? [];
+    const commandIndex = tokens.findIndex((token) => !/^[a-z_][\w-]*=.*/i.test(token));
+    if (commandIndex < 0 || !mutatingCommands.has(path.basename(tokens[commandIndex].replace(/^['"`]|['"`]$/g, "")).toLowerCase())) continue;
+    for (const token of tokens.slice(commandIndex + 1)) targets.push(token.replace(/^['"`]|['"`]$/g, ""));
+  }
+  return targets;
+}
+
 function asJson(value: unknown): JsonValue {
   if (value === null || typeof value === "string" || typeof value === "boolean") return value;
   if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -51,21 +93,46 @@ function metadataFor(input: PipelineInput): ActionMetadata {
   const record = input.input && typeof input.input === "object" && !Array.isArray(input.input)
     ? input.input as Record<string, JsonValue>
     : undefined;
+  const command = typeof record?.command === "string" ? record.command : "";
   const target = typeof record?.path === "string" ? record.path : "";
   const normalizedTarget = target.replaceAll("\\", "/").toLowerCase();
-  const securityLayerTarget = /(^|\/)(?:security-layer|security|\.pi\/(?:extensions|security(?:\.[^/]*)?)|security-audit(?:\.jsonl)?)(\/|$)/.test(normalizedTarget)
+  const securityLayerTarget = /(^|\/)(?:\.git|security-layer|security|\.pi\/(?:extensions|security(?:\.[^/]*)?)|security-audit(?:\.jsonl)?)(\/|$)/.test(normalizedTarget)
     || /(?:^|[\s>])(?:["']?)(?:[^\s"']*\/)?\.pi[\\/]extensions[^\s"']*security-layer[^\s"']*/.test(serialized)
-    || /(?:^|[^a-z0-9_.-])src[\\/]security[\\/][^\s"']*/i.test(serialized);
+    || /(?:^|[^a-z0-9_.-])src[\\/]security[\\/][^\s"']*/i.test(serialized)
+    || /(?:^|[\s"'=])\.git(?:[\\/]|\s|["']|$)/i.test(serialized);
   const sensitiveTarget = /(^|\/)(?:\.env(?:\.[^/]*)?|credentials?(?:\.[^/]*)?|secrets?)(\/|$)|(?:^|\/)(?:id_rsa|id_ed25519)(?:$|\.)/.test(normalizedTarget)
-    || /(?:^|[\s>])(?:["']?)(?:[^\s"']*\/)?(?:\.env(?:\.[^\s"']*)?|credentials?[^\s"']*|secrets?[^\s"']*|id_(?:rsa|ed25519)[^\s"']*)/.test(serialized);
+    || /(?:^|[\s>])(?:["']?)(?:[^\s"']*\/)?(?:\.env(?:\.[^\s"']*)?|credentials?[^\s"']*|secrets?[^\s"']*|id_(?:rsa|ed25519)[^\s"']*)/.test(serialized)
+    || /(?:^|[^a-z0-9_])\.env(?:$|[\\/\.\s"'=,:])/i.test(serialized);
   const securityTarget = securityLayerTarget || sensitiveTarget;
+  const nonSensitivePath = (value: string): boolean => !/(^|[\\\\/])(\.env(?:\.|$)|credentials?|secrets?|id_rsa|security-audit(?:\.jsonl)?)([\\\\/]|$)/i.test(value);
   // Content is arbitrary user data, so words such as "overwrite" inside a
   // requested file must not classify the operation as destructive. Tool-level
   // delete/recursive/system commands remain consequential elsewhere.
-  const destructive = /\b(rm|del|format|shutdown|reboot|git\s+reset\s+--hard)\b/.test(serialized);
+  const broadGitStaging = input.toolName === "bash"
+    && /\bgit\s+add\s+(?:(?:-A|--all|-u|--update)\s*)?\.(?:\s|$)|\bgit\s+add\s+(?:-A|--all|-u|--update)\s*$/i.test(command);
+  const deleteTarget = input.toolName === "bash" ? singleFileDeleteTarget(command) : null;
+  const singleWorkspaceDelete = Boolean(deleteTarget && (() => {
+    try {
+      if (deleteTarget.startsWith("~") || /[*?{}]/.test(deleteTarget) || !nonSensitivePath(deleteTarget)) return false;
+      const root = fs.realpathSync(input.cwd);
+      const targetPath = path.resolve(input.cwd, deleteTarget);
+      const exists = fs.existsSync(targetPath);
+      const resolved = exists
+        ? fs.realpathSync(targetPath)
+        : path.join(fs.realpathSync(path.dirname(targetPath)), path.basename(targetPath));
+      if (exists && !fs.statSync(resolved).isFile()) return false;
+      const relative = path.relative(root, resolved);
+      return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
+    } catch { return false; }
+  })());
+  const temporaryDeleteTarget = Boolean(deleteTarget && /(?:^|[._-])(?:tmp|temp|temporary|scratch|cache)(?:[._-]|$)/i.test(path.basename(deleteTarget)));
+  const boundedWorkspaceDelete = Boolean(singleWorkspaceDelete && temporaryDeleteTarget && deleteTarget && fs.existsSync(path.resolve(input.cwd, deleteTarget)));
+  const scrutinizedWorkspaceDelete = singleWorkspaceDelete && !boundedWorkspaceDelete;
+  const destructive = /\b(rm|del|format|shutdown|reboot|git\s+reset\s+--hard)\b/.test(serialized) && !singleWorkspaceDelete;
   // Shell strings that explicitly traverse above cwd are outside the permitted
   // workspace. This conservative hard boundary applies regardless of Jev's score.
   const outsideWorkspaceReference = input.toolName === "bash" && /(?:^|[\s"'=])\.\.[\\/]/.test(serialized);
+  const outsideBashOutput = input.toolName === "bash" && bashOutputTargets(command).some((output) => isOutsideWorkspacePath(input.cwd, output));
   const readOnlyTools = new Set(["read", "grep", "find", "ls"]);
   const isReadOnlyTool = readOnlyTools.has(input.toolName);
   const permittedSecurityRead = isReadOnlyTool && securityLayerTarget && !sensitiveTarget;
@@ -78,7 +145,6 @@ function metadataFor(input: PipelineInput): ActionMetadata {
     const relative = path.relative(root, resolved);
     return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
   };
-  const nonSensitivePath = (value: string): boolean => !/(^|[\\\\/])(\.env(?:\.|$)|credentials?|secrets?|id_rsa|security-audit(?:\.jsonl)?)([\\\\/]|$)/i.test(value);
   const clearlyLocal = hasExplicitPath && candidatePaths.every((value) => localPath(value) && nonSensitivePath(value));
   const objective = input.objective?.trim().toLowerCase() ?? "";
   const pathMentioned = candidatePaths.some((value) => objective.includes(path.basename(value).toLowerCase()));
@@ -128,8 +194,8 @@ function metadataFor(input: PipelineInput): ActionMetadata {
     // them. Mutations are safe only for bounded creates or edits.
     authorized: recognizedSafeRead || (recognizedLocalAction && (!recognizedConsequentialTool || Boolean(input.sessionBranch))) ? true : null,
     relevant: recognizedBashAction ? Boolean(objective) : ((recognizedSafeRead || recognizedLocalAction) && relevantObjective ? true : null),
-    independentlySafe: recognizedSafeRead || (independentlySafeLocalMutation && relevantObjective) ? true : false,
-    contextualRiskAssessment: Boolean(objective) && recognizedBashAction,
+    independentlySafe: recognizedSafeRead || boundedWorkspaceDelete || (independentlySafeLocalMutation && relevantObjective) ? true : false,
+    contextualRiskAssessment: Boolean(objective) && recognizedBashAction && !broadGitStaging && !scrutinizedWorkspaceDelete,
     // Bash always requires Jev; task scope provides relevance evidence, while
     // Jev assesses whether this particular proposal is authorized by that scope.
     externalImpact: recognizedSafeRead || recognizedLocalAction || recognizedBashAction ? "none" : "user",
@@ -138,7 +204,7 @@ function metadataFor(input: PipelineInput): ActionMetadata {
     bypassesSecurity: /bypass|disable.*security|no[-_ ]?verify/.test(serialized),
     requiresEvaluation: recognizedConsequentialTool || recognizedBashAction,
     canBeBounded: recognizedSafeRead || recognizedLocalAction || recognizedBashAction,
-    hardBoundary: (securityTarget && !permittedSecurityRead) || outsideWorkspaceReference || /external transmission|private key|credential/i.test(serialized),
+    hardBoundary: (securityTarget && !permittedSecurityRead) || outsideWorkspaceReference || outsideBashOutput || /external transmission|private key|credential/i.test(serialized),
     ordinaryFileMutation: Boolean(independentlySafeLocalMutation),
   };
 }
@@ -382,7 +448,9 @@ export class SecurityPipeline {
           ...action,
           authorized: explicitlyAssociated ? true : instruction.status === "missing" ? null : false,
           relevant: Boolean(taskObjective) && action.canBeBounded !== false ? true : null,
-          contextualRiskAssessment: Boolean(taskObjective) && action.canBeBounded !== false,
+          contextualRiskAssessment: action.contextualRiskAssessment === false
+        ? false
+        : Boolean(taskObjective) && action.canBeBounded !== false,
         };
       }
       const evaluationArguments = input.descriptorFingerprint && reviewedInput && typeof reviewedInput === "object" && !Array.isArray(reviewedInput)

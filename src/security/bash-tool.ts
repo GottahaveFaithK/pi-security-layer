@@ -48,7 +48,10 @@ export function createControlledBashTool(cwd: string, pipeline: SecurityPipeline
         if (!pipeline.isAdmissionValid(pipelineInput, expected, currentBranch)) return false;
         return pipeline.consumeAdmission(pipelineInput, expected);
       } }).execute(descriptor, signal);
-      const text = `${execution.stdout}${execution.stderr}${execution.status === "completed" ? "" : `\nCommand ${execution.status}.`}`;
+      const commandOutcome = execution.status === "completed"
+        ? execution.exitCode === 0 ? "" : `\nCommand exited with code ${execution.exitCode}.`
+        : `\nCommand ${execution.status}.`;
+      const text = `${execution.stdout}${execution.stderr}${commandOutcome}`;
       onUpdate?.({ content: [{ type: "text", text }], details: undefined });
       return { content: [{ type: "text", text: text || "(no output)" }], isError: execution.status !== "completed" || execution.exitCode !== 0, details: { status: execution.status, exitCode: execution.exitCode } };
     },

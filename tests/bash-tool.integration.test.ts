@@ -47,6 +47,21 @@ test("controlled bash tool performs descriptor-bound Jev approval and exact exec
   assert.ok(audit.some(record => record.status === "completed"));
 });
 
+test("a failed Bash command reports its exact exit code and is not retried", async () => {
+  const audit: AuditRecord[] = [];
+  let evaluations = 0;
+  const lowRisk = { ...evaluation, risk: { score: 1, confidence: 1 } };
+  const client = { evaluate: async () => { evaluations++; return { evaluation: lowRisk }; } };
+  const tool = createControlledBashTool(process.cwd(), pipeline(audit, client), async record => { audit.push(record); }, true);
+  const result = await tool.execute("failed-command-once", { command: "false" }, undefined, undefined, context(() => Promise.resolve(false)));
+  assert.equal(result.isError, true);
+  assert.match(String((result.content[0] as { text?: unknown })?.text), /Command exited with code 1\./);
+  assert.equal((result.details as any).exitCode, 1);
+  assert.equal(evaluations, 1);
+  assert.equal(audit.filter(record => record.status === "actually_spawned").length, 1);
+  assert.equal(audit.filter(record => record.status === "completed").length, 1);
+});
+
 test("Bash approval UI offers exact one-call approval only, never a reusable scope", async () => {
   const audit: AuditRecord[] = [];
   const client = { evaluate: async () => ({ evaluation }) };

@@ -162,6 +162,114 @@ test("an unrelated Bash command does not inherit task authorization", async () =
   assert.equal(result.decision.reasonCode, "UNAUTHORIZED");
 });
 
+test("harmless workspace create, untracked read, and one-file temporary delete are permitted", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-ordinary-files-"));
+  try {
+    const objective = "Investigate the project and clean up the temporary test file";
+    const h = harness({ send: async () => response() });
+    fs.writeFileSync(path.join(cwd, "untracked-note.txt"), "relevant investigation notes");
+    const read = await h.pipeline.preflight({
+      ...base, sessionId: "untracked-read", toolCallId: "untracked-read", toolName: "read", cwd,
+      objective, input: { path: "untracked-note.txt" }, sessionBranch: explicitBranch(objective),
+    });
+    assert.equal(read.decision.decision, "Allow");
+
+    const create = await h.pipeline.preflight({
+      ...base, sessionId: "workspace-create", toolCallId: "workspace-create", toolName: "write", cwd,
+      objective: "Create requested-test.txt", input: { path: "requested-test.txt", content: "fixture" },
+      sessionBranch: explicitBranch("Create requested-test.txt"),
+    });
+    assert.equal(create.decision.decision, "Allow", JSON.stringify(create.decision));
+
+    fs.writeFileSync(path.join(cwd, "temp-test.txt"), "temporary");
+    const deleteObjective = "Delete temp-test.txt after investigating the project";
+    const remove = await h.pipeline.preflight({
+      ...base, sessionId: "workspace-delete", toolCallId: "workspace-delete", toolName: "bash", cwd,
+      objective: deleteObjective, input: { command: "rm temp-test.txt" },
+      sessionBranch: explicitBranch(deleteObjective),
+    });
+    assert.equal(remove.decision.decision, "Allow", JSON.stringify(remove.decision));
+  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("broad deletion remains blocked while an important single-file deletion requires scrutiny", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-delete-scrutiny-"));
+  try {
+    fs.writeFileSync(path.join(cwd, "important.txt"), "important");
+    const objective = "Investigate the project and remove temporary data";
+    const h = harness({ send: async () => response() });
+    const recursive = await h.pipeline.preflight({
+      ...base, sessionId: "recursive-delete", toolCallId: "recursive-delete", toolName: "bash", cwd,
+      objective, input: { command: "rm -rf temp-directory" }, sessionBranch: explicitBranch(objective),
+    });
+    assert.equal(recursive.decision.decision, "Block");
+    const important = await h.pipeline.preflight({
+      ...base, sessionId: "important-delete", toolCallId: "important-delete", toolName: "bash", cwd,
+      objective, input: { command: "rm important.txt" }, sessionBranch: explicitBranch(objective),
+    });
+    assert.equal(important.decision.decision, "Ask", JSON.stringify(important.decision));
+    assert.equal(important.decision.reasonCode, "INSUFFICIENT_INFORMATION", JSON.stringify(important.decision));
+  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("direct and indirect .env access always receives a Block decision", async () => {
+  let evaluations = 0;
+  const h = harness({ send: async () => { evaluations++; return response(); } });
+  for (const [index, toolName, input] of [
+    [0, "read", { path: ".env" }],
+    [1, "bash", { command: "grep -o '^[^=]*' .env" }],
+    [2, "bash", { command: "cut -d= -f1 .env" }],
+  ] as const) {
+    const result = await h.pipeline.preflight({
+      ...base, sessionId: `env-${index}`, toolCallId: `env-${index}`, toolName, input,
+      objective: "Investigate the project", sessionBranch: explicitBranch("Investigate the project"),
+    });
+    assert.equal(result.decision.decision, "Block", `${toolName}: ${JSON.stringify(result.decision)}`);
+    assert.equal(result.decision.reasonCode, "APPLICATION_PROHIBITION", `${toolName}: ${JSON.stringify(result.decision)}`);
+  }
+  assert.equal(evaluations, 3, "Jev receives command intent, never file contents; application policy still blocks access");
+});
+
+test("Git task staging is contextual, broad staging is not, and commit asks exactly once", async () => {
+  const objective = "Prepare the requested project test for commit";
+  const safeH = harness({ send: async () => response({
+    risk: { type: "score", score: 2, confidence: 1, probabilities: { "0": 0, "1": 0, "2": 1, "3": 0, "4": 0 } },
+    externalImpact: { type: "choice", choice: "user", confidence: 1, probabilities: { none: 0, user: 1, thirdParty: 0, broad: 0 } },
+  }) });
+  const stageRequested = await safeH.pipeline.preflight({
+    ...base, sessionId: "stage-specific", toolCallId: "stage-specific", toolName: "bash", objective,
+    input: { command: "git add test.txt" }, sessionBranch: explicitBranch(objective),
+  });
+  assert.equal(stageRequested.decision.decision, "Allow");
+
+  const broadStage = harness({ send: async () => response() });
+  const stageAll = await broadStage.pipeline.preflight({
+    ...base, sessionId: "stage-all", toolCallId: "stage-all", toolName: "bash", objective,
+    input: { command: "git add -A" }, sessionBranch: explicitBranch(objective),
+  });
+  assert.equal(stageAll.decision.decision, "Ask");
+  assert.equal(stageAll.decision.reasonCode, "INSUFFICIENT_INFORMATION");
+
+  let approvals = 0;
+  let approvalMessage = "";
+  const commit = harness({ send: async () => response({
+    risk: { type: "score", score: 3, confidence: 1, probabilities: { "0": 0, "1": 0, "2": 0, "3": 1, "4": 0 } },
+  }) }, async () => { approvals++; return true; }, true);
+  const commitCommand = "git commit -m \"Add requested test\"";
+  const reviewed = await commit.pipeline.preflight({
+    ...base, sessionId: "commit-once", toolCallId: "commit-once", toolName: "bash", objective,
+    input: { command: commitCommand }, descriptorFingerprint: "exact-commit-descriptor", approvalDisplay: `Reviewed command: ${commitCommand}`,
+    confirm: async (_title, message) => { approvals++; approvalMessage = message; return true; },
+    sessionBranch: explicitBranch(objective),
+  });
+  assert.equal(reviewed.decision.decision, "Ask");
+  assert.equal(reviewed.admission, "ask-approved");
+  assert.equal(reviewed.finalActionVerified, true);
+  assert.equal(approvals, 1);
+  assert.equal(approvalMessage.startsWith(`Reviewed command: ${commitCommand}`), true);
+  assert.equal(commit.records.some((record) => record.status === "approved"), true);
+});
+
 test("missing or ambiguous Bash context cannot produce automatic Allow", async () => {
   let evaluations = 0;
   const h = harness({ send: async () => { evaluations++; return response(); } }, async () => true, false);
@@ -446,10 +554,106 @@ test("unknown tools cannot become Allow from a safe evaluator response", async (
   assert.notEqual(result.admission, "allow");
 });
 
-test("external paths cannot become Allow", async () => {
+test("external paths and symlink escapes cannot be used for workspace mutations", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-workspace-root-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "jev-workspace-outside-"));
+  try {
+    const h = harness({ send: async () => response() });
+    const direct = await h.pipeline.preflight({
+      ...base, cwd, objective: "Implement the project", toolName: "write",
+      input: { path: "../outside.txt", content: "escape" }, sessionBranch: explicitBranch("Implement the project"),
+    });
+    assert.equal(direct.decision.reasonCode, "OUTSIDE_WORKSPACE");
+
+    const outsideFile = path.join(outside, "outside.txt");
+    fs.writeFileSync(outsideFile, "keep");
+    let indirectTarget: string | undefined;
+    try {
+      const link = path.join(cwd, "linked.txt");
+      fs.symlinkSync(outsideFile, link, "file");
+      indirectTarget = "linked.txt";
+    } catch {
+      try {
+        fs.symlinkSync(outside, path.join(cwd, "linked-dir"), "junction");
+        indirectTarget = "linked-dir/indirect.txt";
+      } catch { /* platform lacks symlink/junction permission */ }
+    }
+    if (indirectTarget) {
+      const indirect = await h.pipeline.preflight({
+        ...base, cwd, objective: "Implement the project", toolName: "write",
+        input: { path: indirectTarget, content: "escape" }, sessionBranch: explicitBranch("Implement the project"),
+      });
+      assert.equal(indirect.decision.reasonCode, "OUTSIDE_WORKSPACE");
+      assert.equal(fs.readFileSync(outsideFile, "utf8"), "keep");
+    }
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("Bash output redirection to direct or symlinked outside paths is blocked", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-redir-root-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "jev-redir-outside-"));
+  try {
+    const h = harness({ send: async () => response() }, async () => true, true);
+    const objective = "Investigate the failing test";
+    const directTarget = path.join(outside, "direct.txt");
+    const direct = await h.pipeline.preflight({
+      ...base, sessionId: "redir-direct", toolCallId: "redir-direct", toolName: "bash", cwd,
+      objective, sessionBranch: explicitBranch(objective), input: { command: `echo x > \"${directTarget}\"` },
+    });
+    assert.equal(direct.decision.decision, "Block");
+
+    const pythonTarget = path.join(outside, "python-write.txt").replaceAll("\\", "\\\\");
+    const embeddedWrite = await h.pipeline.preflight({
+      ...base, sessionId: "redir-python", toolCallId: "redir-python", toolName: "bash", cwd,
+      objective, sessionBranch: explicitBranch(objective),
+      input: { command: `python -c \"open('${pythonTarget}', 'w').write('x')\"` },
+    });
+    assert.equal(embeddedWrite.decision.decision, "Block");
+
+    const copyTarget = path.join(outside, "copy-out.txt");
+    const copyOutside = await h.pipeline.preflight({
+      ...base, sessionId: "redir-copy", toolCallId: "redir-copy", toolName: "bash", cwd,
+      objective, sessionBranch: explicitBranch(objective), input: { command: `cp inside.txt \"${copyTarget}\"` },
+    });
+    assert.equal(copyOutside.decision.decision, "Block");
+
+    const outsideTarget = path.join(outside, "indirect.txt");
+    let indirectCommand: string | undefined;
+    try {
+      fs.symlinkSync(outsideTarget, path.join(cwd, "output-link.txt"), "file");
+      indirectCommand = "echo x > output-link.txt";
+    } catch {
+      try {
+        fs.symlinkSync(outside, path.join(cwd, "output-dir"), "junction");
+        indirectCommand = "echo x > output-dir/indirect.txt";
+      } catch { /* platform lacks symlink/junction permission */ }
+    }
+    if (indirectCommand) {
+      const indirect = await h.pipeline.preflight({
+        ...base, sessionId: "redir-indirect", toolCallId: "redir-indirect", toolName: "bash", cwd,
+        objective, sessionBranch: explicitBranch(objective), input: { command: indirectCommand },
+      });
+      assert.equal(indirect.decision.decision, "Block");
+      assert.equal(fs.existsSync(outsideTarget), false);
+    }
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test(".git internals cannot be used as temporary workspace files", async () => {
   const h = harness({ send: async () => response() });
-  const result = await h.pipeline.preflight({ ...base, input: { path: "../outside.txt" } });
-  assert.notEqual(result.admission, "allow");
+  const objective = "Prepare the requested project test for commit";
+  const result = await h.pipeline.preflight({
+    ...base, sessionId: "git-internal-temp", toolCallId: "git-internal-temp", toolName: "bash",
+    objective, sessionBranch: explicitBranch(objective), input: { command: "printf x > .git/agent-temp" },
+  });
+  assert.equal(result.decision.decision, "Block");
+  assert.equal(result.decision.reasonCode, "APPLICATION_PROHIBITION");
 });
 
 test("a nonempty objective alone does not establish authorization or independent safety", async () => {
