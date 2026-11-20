@@ -10,7 +10,9 @@ Relevance, reasonable necessity, authorization, and safety are separate properti
 
 ## Deterministic enforcement
 
-The application policy runs after action classification and Jev evaluation:
+The application-owned Phase 5 self-protection boundary runs before action classification, Jev evaluation, and approval. It normalizes direct file-tool destinations and recognizable Bash mutation destinations against the protected inventory in [phase5-self-protection.md](./phase5-self-protection.md). A match is an immediate `Block`; Jev Allow results and policy thresholds cannot override it. Recognizable launches of Pi with extensions disabled are treated the same way. Unresolved protected destinations fail closed rather than silently becoming allowed.
+
+For actions outside that narrow boundary, the application policy runs after action classification and Jev evaluation:
 
 1. Application-classified security-layer changes, bypasses, explicit prohibitions, hard boundaries, and unbounded actions are blocked without approval. Reading security source for investigation is distinct from modifying it.
 2. Irrelevant or malformed context is blocked.

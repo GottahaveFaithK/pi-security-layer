@@ -8,6 +8,7 @@ import { redactAuditRecord, type AuditRecord } from "./audit.js";
 import { actionFingerprint, isValidApprovalAction, isValidApprovalIdentity, requestApproval, type ApprovalChoice } from "./approval.js";
 import { ApprovalScopeStore, createApprovalScope, type ApprovalScope, type ScopeAction, type ScopeTargetKind } from "./approval-scope.js";
 import { isTaskClarification, selectInstruction, substantiveObjective, type InstructionSnapshot } from "./instruction-context.js";
+import { createSelfProtectionPolicy, inspectSelfProtection, type SelfProtectionPolicy } from "./self-protection.js";
 
 export interface PipelineInput {
   sessionId: string; toolCallId: string; parentToolCallId?: string; toolName: string; input: JsonValue;
@@ -35,6 +36,8 @@ export interface PipelineOptions {
   verifyFinalAction?: (input: PipelineInput) => Pick<ApprovalActionShape, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input"> | Promise<Pick<ApprovalActionShape, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input"> | undefined>;
   /** Explicit opt-in for a host that supplies verifyFinalAction. */
   approvalSupported?: boolean;
+  /** Application-owned protection checked before Jev or approval. */
+  selfProtection?: SelfProtectionPolicy;
 }
 
 type ApprovalActionShape = { sessionId: string; toolCallId: string; toolName: string; cwd: string; input: JsonValue };
@@ -404,6 +407,14 @@ export class SecurityPipeline {
     const fingerprint = this.fingerprint({ ...input, input: reviewedInput });
     const base = { timestamp: new Date().toISOString(), sessionId: input.sessionId, taskId: input.taskId ?? this.taskId(input.sessionId), toolCallId: input.toolCallId, toolName: input.toolName, parentToolCallId: input.parentToolCallId, cwd: input.cwd, arguments: reviewedInput, actionFingerprint: fingerprint };
     await this.audit({ ...base, status: "attempted" });
+    const selfProtection = this.options.selfProtection ?? createSelfProtectionPolicy(input.cwd);
+    const protection = inspectSelfProtection(selfProtection, input.toolName, reviewedInput, input.cwd);
+    if (protection.blocked) {
+      const decision: PolicyDecision = { decision: "Block", reasonCode: "APPLICATION_PROHIBITION", explanation: protection.reason ?? "Application-owned self-protection forbids this action." };
+      await this.audit({ ...base, status: "blocked", decision: decision.decision, reasonCode: decision.reasonCode, reason: decision.explanation });
+      this.contexts.get(input.sessionId)?.recordCall(input.toolName, reviewedInput, { status: "blocked", reason: decision.reasonCode });
+      return { admission: "blocked", decision, failure: protection.unresolved ? { kind: "insufficient" } : undefined };
+    }
     // Runtime callers can bypass TypeScript declarations. Never allow a
     // malformed session branch to reach extraction or instruction selection.
     if (input.sessionBranch !== undefined && !Array.isArray(input.sessionBranch)) {

@@ -5,6 +5,7 @@ import { extractObjective, SecurityPipeline } from "./pipeline.js";
 import { isTaskClarification } from "./instruction-context.js";
 import { createSecurityWrappedTool } from "./tool-override.js";
 import { createControlledBashTool } from "./bash-tool.js";
+import { createSelfProtectionPolicy } from "./self-protection.js";
 
 /** Replacement definitions intercept Pi's final ToolDefinition.execute() boundary.
  * Bash is executed by the extension-owned descriptor executor, never Pi's
@@ -28,6 +29,7 @@ export default function securityLayer(pi: ExtensionAPI): void {
   const pipeline = new SecurityPipeline({
     audit: createFileAuditWriter(() => process.cwd()),
     approvalSupported: true,
+    selfProtection: createSelfProtectionPolicy(process.cwd()),
     // The wrapper invokes this with the immutable, final execute() snapshot.
     verifyFinalAction: (input) => ({
       // Re-read the live host session at the final approval check so a session

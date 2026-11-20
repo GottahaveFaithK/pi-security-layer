@@ -8,3 +8,4 @@ export * from "./pipeline.js";
 export * from "./bash-descriptor.js";
 export * from "./bash-executor.js";
 export * from "./bash-tool.js";
+export * from "./self-protection.js";

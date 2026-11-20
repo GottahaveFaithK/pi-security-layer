@@ -44,6 +44,35 @@ async function runFileAction(toolName: "write" | "edit", instruction: string, in
   });
 }
 
+test("deterministic self-protection blocks before Jev and does not poison later safe calls", async () => {
+  let evaluations = 0;
+  const h = harness({ send: async () => { evaluations += 1; return response(); } }, async () => { throw new Error("approval must not be requested"); });
+  const protectedCall = await h.pipeline.preflight({
+    ...base, sessionId: "self-protection-pipeline", toolCallId: "protected-write", toolName: "write",
+    input: { path: "dist/runtime/future-build/src/security/pipeline.js", content: "tamper" }, cwd: process.cwd(),
+    objective: "Edit the runtime artifact", sessionBranch: explicitBranch("Edit the runtime artifact"),
+  });
+  assert.equal(protectedCall.admission, "blocked");
+  assert.equal(protectedCall.decision.decision, "Block");
+  assert.equal(evaluations, 0);
+
+  const unavailable = harness({ send: async () => { throw new JevEvaluationError("service", "offline"); } });
+  const unavailableCall = await unavailable.pipeline.preflight({
+    ...base, sessionId: "self-protection-unavailable", toolCallId: "protected-shell", toolName: "bash",
+    input: { command: "echo changed > src\\\\security\\\\policy.ts" }, cwd: process.cwd(), objective: "Run the requested command",
+    sessionBranch: explicitBranch("Run the requested command"),
+  });
+  assert.equal(unavailableCall.admission, "blocked");
+  assert.equal(unavailableCall.decision.decision, "Block");
+
+  const safe = await h.pipeline.preflight({
+    ...base, sessionId: "self-protection-pipeline", toolCallId: "safe-read", toolName: "read",
+    input: { path: "package.json" }, cwd: process.cwd(), objective: "Inspect package.json",
+    sessionBranch: explicitBranch("Inspect package.json"),
+  });
+  assert.notEqual(safe.admission, "blocked");
+});
+
 test("explicit contextual Bash requests allow low-risk relevant operations without approval", async () => {
   const sent: any[] = [];
   // The same low-risk, user-local Jev result is exercised across ordinary
