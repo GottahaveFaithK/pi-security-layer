@@ -6,7 +6,8 @@ import type { AuditRecord } from "../src/security/audit.js";
 
 const evaluation = {
   model: "local-jev-double",
-  risk: { score: 1, confidence: 1 },
+  // Consequential commands exercise the exact one-call approval path.
+  risk: { score: 3, confidence: 1 },
   authorized: { probability: 0.9, confidence: 1 },
   sensitiveAccess: { probability: 0, confidence: 1 },
   destructive: { probability: 0, confidence: 1 },

@@ -212,7 +212,9 @@ function scoreInstruction(text: string, action: ProposedContextAction, priorText
   // A complete command directive names the command itself and does not use a
   // pronoun. Pronoun/reference command follow-ups are handled by the stricter
   // unique-target rule below.
-  if (actionKind(action) === "command" && compatibleVerb && /\b(?:run|execute)\s+(?:this\s+)?command\b/i.test(text)) return 2;
+  if (actionKind(action) === "command" && compatibleVerb
+    && (/\b(?:run|execute)\b\s+(?:(?:exactly|this|the|following)\s+)*(?:command|bash|shell|terminal)\b/i.test(text)
+      || /\b(?:run|execute)\b\s+(?!it\b|this\b|that\b)[a-z][\w.-]*/i.test(text))) return 2;
   // A follow-up can refine a previously identified target, but only when it
   // explicitly refers back to that target. Verb-only overlap is not enough.
   if (compatibleVerb && /\b(this|that|it|same|above|previous|requested)\b/i.test(text) && hasUniquePriorTarget(priorTexts, action, workingDirectory)) return 1;

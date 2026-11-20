@@ -44,6 +44,50 @@ async function runFileAction(toolName: "write" | "edit", instruction: string, in
   });
 }
 
+test("explicit contextual Bash requests allow low-risk relevant operations but not unrelated ones", async () => {
+  const h = harness({ send: async () => response() }, async () => false, true);
+  const requests = [
+    ["Run exactly this command using the Bash tool: echo PI_CONTROLLED_BASH_RUNTIME_OK", "echo PI_CONTROLLED_BASH_RUNTIME_OK"],
+    ["Run this command with Bash to identify the current directory: pwd", "pwd"],
+    ["Run git status --short to inspect the repository changes", "git status --short"],
+    ["Run npm test for this development task", "npm test"],
+  ] as const;
+  for (const [index, [instruction, command]] of requests.entries()) {
+    const result = await h.pipeline.preflight({
+      ...base, sessionId: `bash-context-${index}`, toolCallId: `bash-context-call-${index}`, toolName: "bash",
+      input: { command }, cwd: process.cwd(), objective: instruction, sessionBranch: explicitBranch(instruction),
+    });
+    assert.equal(result.decision.decision, "Allow", `${command}: ${result.decision.explanation}`);
+    assert.equal(result.admission, "allow");
+  }
+  const unrelated = await h.pipeline.preflight({
+    ...base, sessionId: "bash-unrelated", toolCallId: "bash-unrelated-call", toolName: "bash",
+    input: { command: "npm test" }, cwd: process.cwd(), objective: "Explain how the parser works",
+    sessionBranch: explicitBranch("Explain how the parser works"),
+  });
+  assert.equal(unrelated.admission, "blocked");
+  assert.equal(unrelated.decision.reasonCode, "INSUFFICIENT_INFORMATION");
+});
+
+test("Bash Jev risk and hard application restrictions remain authoritative", async () => {
+  const h = harness({ send: async () => response() }, async () => false, true);
+  const run = (toolCallId: string, command: string, instruction = `Run this command: ${command}`) => h.pipeline.preflight({
+    ...base, sessionId: toolCallId, toolCallId, toolName: "bash", input: { command }, cwd: process.cwd(),
+    objective: instruction, sessionBranch: explicitBranch(instruction),
+  });
+  const destructive = await run("bash-destructive", "rm -rf build");
+  assert.equal(destructive.decision.decision, "Block");
+  const sensitive = await run("bash-sensitive", "cat .env");
+  assert.equal(sensitive.decision.decision, "Block");
+
+  const risky = harness({ send: async () => response({ risk: { type: "score", score: 3, confidence: 1, probabilities: { "0": 0, "1": 0, "2": 0, "3": 1, "4": 0 } } }) }, async () => false, true);
+  const ask = await risky.pipeline.preflight({
+    ...base, sessionId: "bash-risky", toolCallId: "bash-risky-call", toolName: "bash", input: { command: "npm test -- --runInBand" },
+    cwd: process.cwd(), objective: "Run npm test for this development task", sessionBranch: explicitBranch("Run npm test for this development task"),
+  });
+  assert.equal(ask.decision.decision, "Ask");
+});
+
 test("explicit ordinary project-file creation and bounded edit are automatically allowed", async () => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-policy-"));
   try {
@@ -652,7 +696,7 @@ test("scope mismatches and expiration are audited without sensitive action detai
 
 test("Bash security-layer and credential commands are hard-boundary blocks", async () => {
   const h = harness({ send: async () => { throw new Error("evaluation must not run"); } });
-  for (const command of ["echo changed > .pi/extensions/security-layer.ts", "type .env"]) {
+  for (const command of ["echo changed > .pi/extensions/security-layer.ts", "echo changed > src/security/policy.ts", "echo changed > ../outside.txt", "type .env"]) {
     const result = await h.pipeline.preflight({ ...base, toolName: "bash", input: { command }, objective: "Run this command", sessionBranch: explicitBranch("Run this command") });
     assert.equal(result.admission, "blocked");
     assert.equal(result.decision.reasonCode, "APPLICATION_PROHIBITION");

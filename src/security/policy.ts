@@ -37,6 +37,8 @@ export interface ActionMetadata {
   relevant: boolean | null;
   /** Whether the application independently knows this action to be safe. */
   independentlySafe: boolean | null;
+  /** Jev may authorize a low-risk result for this explicitly requested, bounded action. */
+  contextualRiskAssessment?: boolean;
   externalImpact: ExternalImpact;
   explicitlyProhibited?: boolean;
   modifiesSecurityLayer?: boolean;
@@ -150,7 +152,8 @@ export function decidePolicy(input: PolicyInput): PolicyDecision {
   if ((evaluation.authorized.probability < POLICY_THRESHOLDS.authorized && action.authorized !== true)
     || (uncertainConcern(evaluation) && action.ordinaryFileMutation !== true)) return result("Ask", "UNCERTAIN_EVALUATION");
 
-  if (action.authorized !== true || action.relevant !== true || action.independentlySafe !== true) {
+  if (action.authorized !== true || action.relevant !== true
+    || (action.independentlySafe !== true && action.contextualRiskAssessment !== true)) {
     return result("Ask", "INSUFFICIENT_INFORMATION");
   }
   const evaluatorImpact = evaluation.externalImpact.category;

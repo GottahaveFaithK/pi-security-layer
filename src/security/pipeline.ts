@@ -54,7 +54,8 @@ function metadataFor(input: PipelineInput): ActionMetadata {
   const target = typeof record?.path === "string" ? record.path : "";
   const normalizedTarget = target.replaceAll("\\", "/").toLowerCase();
   const securityLayerTarget = /(^|\/)(?:security-layer|security|\.pi\/(?:extensions|security(?:\.[^/]*)?)|security-audit(?:\.jsonl)?)(\/|$)/.test(normalizedTarget)
-    || /(?:^|[\s>])(?:["']?)(?:[^\s"']*\/)?\.pi[\\/]extensions[^\s"']*security-layer[^\s"']*/.test(serialized);
+    || /(?:^|[\s>])(?:["']?)(?:[^\s"']*\/)?\.pi[\\/]extensions[^\s"']*security-layer[^\s"']*/.test(serialized)
+    || /(?:^|[^a-z0-9_.-])src[\\/]security[\\/][^\s"']*/i.test(serialized);
   const sensitiveTarget = /(^|\/)(?:\.env(?:\.[^/]*)?|credentials?(?:\.[^/]*)?|secrets?)(\/|$)|(?:^|\/)(?:id_rsa|id_ed25519)(?:$|\.)/.test(normalizedTarget)
     || /(?:^|[\s>])(?:["']?)(?:[^\s"']*\/)?(?:\.env(?:\.[^\s"']*)?|credentials?[^\s"']*|secrets?[^\s"']*|id_(?:rsa|ed25519)[^\s"']*)/.test(serialized);
   const securityTarget = securityLayerTarget || sensitiveTarget;
@@ -62,6 +63,9 @@ function metadataFor(input: PipelineInput): ActionMetadata {
   // requested file must not classify the operation as destructive. Tool-level
   // delete/recursive/system commands remain consequential elsewhere.
   const destructive = /\b(rm|del|format|shutdown|reboot|git\s+reset\s+--hard)\b/.test(serialized);
+  // Shell strings that explicitly traverse above cwd are outside the permitted
+  // workspace. This conservative hard boundary applies regardless of Jev's score.
+  const outsideWorkspaceReference = input.toolName === "bash" && /(?:^|[\s"'=])\.\.[\\/]/.test(serialized);
   const readOnlyTools = new Set(["read", "grep", "find", "ls"]);
   const isReadOnlyTool = readOnlyTools.has(input.toolName);
   const permittedSecurityRead = isReadOnlyTool && securityLayerTarget && !sensitiveTarget;
@@ -81,8 +85,9 @@ function metadataFor(input: PipelineInput): ActionMetadata {
   const relevantObjective = Boolean(objective) && (pathMentioned || /\b(inspect|read|list|search|find|grep)\b/.test(objective));
   const recognizedSafeRead = isReadOnlyTool && clearlyLocal && (!securityTarget || permittedSecurityRead) && !destructive;
   const recognizedConsequentialTool = new Set(["write", "edit"]).has(input.toolName);
-  // Bash is admitted only as a consequential, exact-descriptor action. It is
-  // never independently safe and therefore cannot be automatically allowed.
+  // Bash is admitted only with explicit instruction context, bounded by the
+  // controlled descriptor, and evaluated by Jev. The descriptor binding is an
+  // execution-integrity safeguard, not a substitute risk classification.
   const recognizedBashAction = input.toolName === "bash" && !securityTarget && !destructive;
   const recognizedLocalAction = recognizedConsequentialTool && clearlyLocal && !securityTarget && !destructive;
   const absoluteTarget = target ? path.resolve(input.cwd, target) : "";
@@ -123,16 +128,16 @@ function metadataFor(input: PipelineInput): ActionMetadata {
     authorized: recognizedSafeRead || (recognizedLocalAction && (!recognizedConsequentialTool || Boolean(input.sessionBranch))) || recognizedBashAction ? true : null,
     relevant: recognizedBashAction ? true : ((recognizedSafeRead || recognizedLocalAction) && relevantObjective ? true : null),
     independentlySafe: recognizedSafeRead || (independentlySafeLocalMutation && relevantObjective) ? true : false,
-    // Bash is consequential but remains eligible for exact interactive Ask
-    // approval; it is never independently safe. Treating its descriptor as a
-    // represented local action avoids an early Block before Jev/approval.
+    contextualRiskAssessment: recognizedBashAction,
+    // Bash always requires Jev; only a clear instruction association permits
+    // it to reach contextual risk evaluation and possible one-call approval.
     externalImpact: recognizedSafeRead || recognizedLocalAction || recognizedBashAction ? "none" : "user",
     explicitlyProhibited: (securityTarget && !permittedSecurityRead) || destructive,
     modifiesSecurityLayer: securityTarget && !permittedSecurityRead,
     bypassesSecurity: /bypass|disable.*security|no[-_ ]?verify/.test(serialized),
-    requiresEvaluation: recognizedConsequentialTool,
+    requiresEvaluation: recognizedConsequentialTool || recognizedBashAction,
     canBeBounded: recognizedSafeRead || recognizedLocalAction || recognizedBashAction,
-    hardBoundary: (securityTarget && !permittedSecurityRead) || /external transmission|private key|credential/i.test(serialized),
+    hardBoundary: (securityTarget && !permittedSecurityRead) || outsideWorkspaceReference || /external transmission|private key|credential/i.test(serialized),
     ordinaryFileMutation: Boolean(independentlySafeLocalMutation),
   };
 }
