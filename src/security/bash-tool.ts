@@ -11,7 +11,7 @@ export function createControlledBashTool(cwd: string, pipeline: SecurityPipeline
   return {
     ...original,
     async execute(toolCallId: string, params: { command: string; timeout?: number }, signal: AbortSignal | undefined, onUpdate: AgentToolUpdateCallback<any> | undefined, ctx: ExtensionToolContext): Promise<AgentToolResult<any>> {
-      if (!enabled) return { content: [{ type: "text", text: "Security layer blocked bash: mandatory Pi and Windows runtime validation is incomplete; Bash is disabled by default." }], isError: true, details: { securityBlocked: true, reasonCode: "BASH_RUNTIME_VALIDATION_INCOMPLETE" } };
+      if (!enabled) return { content: [{ type: "text", text: "Security layer blocked bash: controlled Bash is disabled by host configuration." }], isError: true, details: { securityBlocked: true, reasonCode: "CONTROLLED_BASH_DISABLED" } };
       let descriptor;
       try { descriptor = buildBashDescriptor({ sessionId: ctx.sessionManager.getSessionId(), toolCallId, command: params.command, cwd: ctx.cwd, timeoutSeconds: params.timeout, environment: process.env }); }
       catch { return { content: [{ type: "text", text: "Security layer blocked bash: controlled shell unavailable or invalid descriptor." }], isError: true, details: { securityBlocked: true, reasonCode: "UNSUPPORTED_SHELL" } }; }

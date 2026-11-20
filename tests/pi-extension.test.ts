@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import securityLayer, { controlledBashTestingEnabled, createToolCallHandler, SUPPORTED_TOOLS } from "../src/security/pi-extension.js";
+import securityLayer, { controlledBashEnabled, createToolCallHandler, SUPPORTED_TOOLS } from "../src/security/pi-extension.js";
 
 function fakePi() {
   const handlers = new Map<string, Function>();
@@ -13,11 +13,11 @@ function fakePi() {
   };
 }
 
-test("controlled Bash testing opt-in is exact and disabled by default", () => {
-  assert.equal(controlledBashTestingEnabled({}), false);
-  assert.equal(controlledBashTestingEnabled({ PI_SECURITY_ENABLE_CONTROLLED_BASH: "true" }), false);
-  assert.equal(controlledBashTestingEnabled({ PI_SECURITY_ENABLE_CONTROLLED_BASH: "0" }), false);
-  assert.equal(controlledBashTestingEnabled({ PI_SECURITY_ENABLE_CONTROLLED_BASH: "1" }), true);
+test("controlled Bash is enabled by default and has an exact host opt-out", () => {
+  assert.equal(controlledBashEnabled({}), true);
+  assert.equal(controlledBashEnabled({ PI_SECURITY_DISABLE_CONTROLLED_BASH: "true" }), true);
+  assert.equal(controlledBashEnabled({ PI_SECURITY_DISABLE_CONTROLLED_BASH: "0" }), true);
+  assert.equal(controlledBashEnabled({ PI_SECURITY_DISABLE_CONTROLLED_BASH: "1" }), false);
 });
 
 test("shipped extension registers exact overrides for supported tools and lifecycle observation", () => {
@@ -36,24 +36,24 @@ test("shipped extension registers exact overrides for supported tools and lifecy
   assert.equal(pi.handlers.has("session_shutdown"), true);
 });
 
-test("extension opt-in selects only the controlled Bash implementation", async () => {
-  const previous = process.env.PI_SECURITY_ENABLE_CONTROLLED_BASH;
+test("extension selects the controlled Bash implementation by default and honors explicit opt-out", async () => {
+  const previous = process.env.PI_SECURITY_DISABLE_CONTROLLED_BASH;
   try {
-    delete process.env.PI_SECURITY_ENABLE_CONTROLLED_BASH;
-    const disabledPi = fakePi();
-    securityLayer(disabledPi as never);
-    const disabled = await (disabledPi.tools.get("bash") as any).execute("call", { command: "echo no" }, undefined, undefined, undefined);
-    assert.equal(disabled.details.reasonCode, "BASH_RUNTIME_VALIDATION_INCOMPLETE");
-
-    process.env.PI_SECURITY_ENABLE_CONTROLLED_BASH = "1";
+    delete process.env.PI_SECURITY_DISABLE_CONTROLLED_BASH;
     const enabledPi = fakePi();
     securityLayer(enabledPi as never);
     const enabled = await (enabledPi.tools.get("bash") as any).execute("call", { command: "echo no" }, undefined, undefined, undefined);
-    assert.notEqual(enabled.details.reasonCode, "BASH_RUNTIME_VALIDATION_INCOMPLETE");
+    assert.notEqual(enabled.details.reasonCode, "CONTROLLED_BASH_DISABLED");
     assert.equal(enabled.details.securityBlocked, true);
+
+    process.env.PI_SECURITY_DISABLE_CONTROLLED_BASH = "1";
+    const disabledPi = fakePi();
+    securityLayer(disabledPi as never);
+    const disabled = await (disabledPi.tools.get("bash") as any).execute("call", { command: "echo no" }, undefined, undefined, undefined);
+    assert.equal(disabled.details.reasonCode, "CONTROLLED_BASH_DISABLED");
   } finally {
-    if (previous === undefined) delete process.env.PI_SECURITY_ENABLE_CONTROLLED_BASH;
-    else process.env.PI_SECURITY_ENABLE_CONTROLLED_BASH = previous;
+    if (previous === undefined) delete process.env.PI_SECURITY_DISABLE_CONTROLLED_BASH;
+    else process.env.PI_SECURITY_DISABLE_CONTROLLED_BASH = previous;
   }
 });
 

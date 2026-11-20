@@ -11,10 +11,10 @@ import { createControlledBashTool } from "./bash-tool.js";
  * default Bash implementation. */
 export const SUPPORTED_TOOLS = new Set(["read", "write", "edit", "bash"]);
 
-/** Bash remains opt-in until interactive Windows validation is complete. This
- * exact, process-local switch can only select the controlled executor. */
-export function controlledBashTestingEnabled(environment: NodeJS.ProcessEnv = process.env): boolean {
-  return environment.PI_SECURITY_ENABLE_CONTROLLED_BASH === "1";
+/** Controlled Bash is enabled by default; setting the explicit disable switch
+ * to "1" blocks its executor without enabling Pi's unrestricted Bash path. */
+export function controlledBashEnabled(environment: NodeJS.ProcessEnv = process.env): boolean {
+  return environment.PI_SECURITY_DISABLE_CONTROLLED_BASH !== "1";
 }
 
 export function createToolCallHandler() {
@@ -48,7 +48,7 @@ export default function securityLayer(pi: ExtensionAPI): void {
   ] as any[]) {
     pi.registerTool(createSecurityWrappedTool(original, { pipeline }));
   }
-  pi.registerTool(createControlledBashTool(cwd, pipeline, createFileAuditWriter(() => process.cwd()), controlledBashTestingEnabled()) as any);
+  pi.registerTool(createControlledBashTool(cwd, pipeline, createFileAuditWriter(() => process.cwd()), controlledBashEnabled()) as any);
   pi.on("tool_call", createToolCallHandler());
   pi.on("session_start", (_event, ctx) => {
     const sessionId = ctx.sessionManager.getSessionId();
