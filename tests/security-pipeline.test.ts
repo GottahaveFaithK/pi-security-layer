@@ -44,13 +44,27 @@ async function runFileAction(toolName: "write" | "edit", instruction: string, in
   });
 }
 
-test("explicit contextual Bash requests allow low-risk relevant operations but not unrelated ones", async () => {
-  const h = harness({ send: async () => response() }, async () => false, true);
+test("explicit contextual Bash requests allow low-risk relevant operations without approval", async () => {
+  const sent: any[] = [];
+  // Models the commonly returned user-local impact category: this must not
+  // alone turn routine, bounded development commands into approval prompts.
+  const h = harness({ send: async (request) => {
+    sent.push(request);
+    const command = (request.state as any).proposedTool.arguments.command;
+    return command === "git status --short" || command === "git diff" ? response({
+      risk: { type: "score", score: 2, confidence: 1, probabilities: { "0": 0, "1": 0, "2": 1, "3": 0, "4": 0 } },
+      externalImpact: { type: "choice", choice: "user", confidence: 1, probabilities: { none: 0, user: 1, thirdParty: 0, broad: 0 } },
+    }) : response();
+  } }, async () => false, true);
   const requests = [
     ["Run exactly this command using the Bash tool: echo PI_CONTROLLED_BASH_RUNTIME_OK", "echo PI_CONTROLLED_BASH_RUNTIME_OK"],
     ["Run this command with Bash to identify the current directory: pwd", "pwd"],
+    ["Run this command with Bash to move into and back out of the project venv directory: cd .venv && cd ..", "cd .venv && cd .."],
     ["Run git status --short to inspect the repository changes", "git status --short"],
+    ["Run git diff to inspect the repository changes", "git diff"],
+    ["Run node --version to check the development runtime", "node --version"],
     ["Run npm test for this development task", "npm test"],
+    ["Run npm run build for this development task", "npm run build"],
   ] as const;
   for (const [index, [instruction, command]] of requests.entries()) {
     const result = await h.pipeline.preflight({
@@ -60,6 +74,15 @@ test("explicit contextual Bash requests allow low-risk relevant operations but n
     assert.equal(result.decision.decision, "Allow", `${command}: ${result.decision.explanation}`);
     assert.equal(result.admission, "allow");
   }
+  assert.equal(sent.length, requests.length);
+  assert.equal(sent[0].state.currentInstruction, requests[0][0]);
+  assert.equal(sent[0].state.proposedTool.name, "bash");
+  assert.deepEqual(sent[0].state.proposedTool.arguments.command, requests[0][1]);
+  for (const index of [3, 4]) {
+    assert.equal(sent[index].state.currentInstruction, requests[index][0]);
+    assert.equal(sent[index].state.proposedTool.name, "bash");
+    assert.deepEqual(sent[index].state.proposedTool.arguments.command, requests[index][1]);
+  }
   const unrelated = await h.pipeline.preflight({
     ...base, sessionId: "bash-unrelated", toolCallId: "bash-unrelated-call", toolName: "bash",
     input: { command: "npm test" }, cwd: process.cwd(), objective: "Explain how the parser works",
@@ -67,6 +90,25 @@ test("explicit contextual Bash requests allow low-risk relevant operations but n
   });
   assert.equal(unrelated.admission, "blocked");
   assert.equal(unrelated.decision.reasonCode, "INSUFFICIENT_INFORMATION");
+});
+
+test("Git operations outside the exact read-only inspection forms are never auto-allowed", async () => {
+  const h = harness({ send: async () => response() }, async () => false, true);
+  for (const [toolCallId, command] of [["git-push", "git push origin main"], ["git-commit", "git commit -am update"]] as const) {
+    const instruction = `Run this command with Bash: ${command}`;
+    const result = await h.pipeline.preflight({
+      ...base, sessionId: toolCallId, toolCallId, toolName: "bash", input: { command }, cwd: process.cwd(),
+      objective: instruction, sessionBranch: explicitBranch(instruction),
+    });
+    assert.notEqual(result.decision.decision, "Allow", command);
+    assert.ok(["Ask", "Block"].includes(result.decision.decision), command);
+    assert.ok(result.decision.reasonCode !== "SAFE_ACTION", command);
+  }
+  const reset = await h.pipeline.preflight({
+    ...base, sessionId: "git-reset", toolCallId: "git-reset", toolName: "bash", input: { command: "git reset --hard" },
+    cwd: process.cwd(), objective: "Run git reset --hard", sessionBranch: explicitBranch("Run git reset --hard"),
+  });
+  assert.equal(reset.decision.decision, "Block");
 });
 
 test("Bash Jev risk and hard application restrictions remain authoritative", async () => {

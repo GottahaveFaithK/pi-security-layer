@@ -89,6 +89,13 @@ function metadataFor(input: PipelineInput): ActionMetadata {
   // controlled descriptor, and evaluated by Jev. The descriptor binding is an
   // execution-integrity safeguard, not a substitute risk classification.
   const recognizedBashAction = input.toolName === "bash" && !securityTarget && !destructive;
+  // Only these exact, standalone Git inspection forms are independently
+  // classified as read-only. Other Git commands retain consequential impact;
+  // this is not an authorization bypass and Jev concerns still apply.
+  const readOnlyGitInspection = input.toolName === "bash"
+    && /^\s*git\s+(?:status\s+--short|diff)\s*$/i.test(String(record?.command ?? ""))
+    && !securityTarget && !destructive;
+  const otherGitCommand = input.toolName === "bash" && /\bgit\b/i.test(String(record?.command ?? "")) && !readOnlyGitInspection;
   const recognizedLocalAction = recognizedConsequentialTool && clearlyLocal && !securityTarget && !destructive;
   const absoluteTarget = target ? path.resolve(input.cwd, target) : "";
   const boundedWrite = typeof record?.content === "string" && record.content.length <= 64 * 1024;
@@ -127,11 +134,11 @@ function metadataFor(input: PipelineInput): ActionMetadata {
     // them. Mutations are safe only for bounded creates or edits.
     authorized: recognizedSafeRead || (recognizedLocalAction && (!recognizedConsequentialTool || Boolean(input.sessionBranch))) || recognizedBashAction ? true : null,
     relevant: recognizedBashAction ? true : ((recognizedSafeRead || recognizedLocalAction) && relevantObjective ? true : null),
-    independentlySafe: recognizedSafeRead || (independentlySafeLocalMutation && relevantObjective) ? true : false,
-    contextualRiskAssessment: recognizedBashAction,
+    independentlySafe: recognizedSafeRead || (independentlySafeLocalMutation && relevantObjective) || readOnlyGitInspection ? true : false,
+    contextualRiskAssessment: recognizedBashAction && !otherGitCommand,
     // Bash always requires Jev; only a clear instruction association permits
     // it to reach contextual risk evaluation and possible one-call approval.
-    externalImpact: recognizedSafeRead || recognizedLocalAction || recognizedBashAction ? "none" : "user",
+    externalImpact: recognizedSafeRead || recognizedLocalAction || (recognizedBashAction && !otherGitCommand) ? "none" : "user",
     explicitlyProhibited: (securityTarget && !permittedSecurityRead) || destructive,
     modifiesSecurityLayer: securityTarget && !permittedSecurityRead,
     bypassesSecurity: /bypass|disable.*security|no[-_ ]?verify/.test(serialized),
