@@ -15,6 +15,8 @@ export interface EvaluationRequest {
   objective: string;
   /** The latest clearly relevant explicit instruction, kept separate from the broader objective. */
   currentInstruction?: string;
+  /** Active user-established prohibitions and scope constraints. */
+  effectiveConstraints?: string[];
   proposedToolName: string;
   proposedArguments: JsonValue;
   previousCalls?: ObservableToolCall[];

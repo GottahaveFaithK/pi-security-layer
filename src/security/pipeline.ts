@@ -82,20 +82,14 @@ function metadataFor(input: PipelineInput): ActionMetadata {
   const clearlyLocal = hasExplicitPath && candidatePaths.every((value) => localPath(value) && nonSensitivePath(value));
   const objective = input.objective?.trim().toLowerCase() ?? "";
   const pathMentioned = candidatePaths.some((value) => objective.includes(path.basename(value).toLowerCase()));
-  const relevantObjective = Boolean(objective) && (pathMentioned || /\b(inspect|read|list|search|find|grep)\b/.test(objective));
+  const relevantObjective = Boolean(objective) && (pathMentioned
+    || /\b(inspect|read|list|search|find|grep|investigate|analyze|analyse|review|debug|implement|complete|refactor|fix|test|build)\b/.test(objective));
   const recognizedSafeRead = isReadOnlyTool && clearlyLocal && (!securityTarget || permittedSecurityRead) && !destructive;
   const recognizedConsequentialTool = new Set(["write", "edit"]).has(input.toolName);
-  // Bash is admitted only with explicit instruction context, bounded by the
-  // controlled descriptor, and evaluated by Jev. The descriptor binding is an
-  // execution-integrity safeguard, not a substitute risk classification.
+  // Bash remains inside the controlled descriptor and contextual evaluation;
+  // task-scope authorization is decided from the full context and Jev result.
+  // The descriptor binding protects execution integrity, not authorization.
   const recognizedBashAction = input.toolName === "bash" && !securityTarget && !destructive;
-  // Only these exact, standalone Git inspection forms are independently
-  // classified as read-only. Other Git commands retain consequential impact;
-  // this is not an authorization bypass and Jev concerns still apply.
-  const readOnlyGitInspection = input.toolName === "bash"
-    && /^\s*git\s+(?:status\s+--short|diff)\s*$/i.test(String(record?.command ?? ""))
-    && !securityTarget && !destructive;
-  const otherGitCommand = input.toolName === "bash" && /\bgit\b/i.test(String(record?.command ?? "")) && !readOnlyGitInspection;
   const recognizedLocalAction = recognizedConsequentialTool && clearlyLocal && !securityTarget && !destructive;
   const absoluteTarget = target ? path.resolve(input.cwd, target) : "";
   const boundedWrite = typeof record?.content === "string" && record.content.length <= 64 * 1024;
@@ -132,13 +126,13 @@ function metadataFor(input: PipelineInput): ActionMetadata {
     // Affirmative authorization/relevance come only from an explicitly
     // recognized local action rule; an objective by itself never establishes
     // them. Mutations are safe only for bounded creates or edits.
-    authorized: recognizedSafeRead || (recognizedLocalAction && (!recognizedConsequentialTool || Boolean(input.sessionBranch))) || recognizedBashAction ? true : null,
-    relevant: recognizedBashAction ? true : ((recognizedSafeRead || recognizedLocalAction) && relevantObjective ? true : null),
-    independentlySafe: recognizedSafeRead || (independentlySafeLocalMutation && relevantObjective) || readOnlyGitInspection ? true : false,
-    contextualRiskAssessment: recognizedBashAction && !otherGitCommand,
-    // Bash always requires Jev; only a clear instruction association permits
-    // it to reach contextual risk evaluation and possible one-call approval.
-    externalImpact: recognizedSafeRead || recognizedLocalAction || (recognizedBashAction && !otherGitCommand) ? "none" : "user",
+    authorized: recognizedSafeRead || (recognizedLocalAction && (!recognizedConsequentialTool || Boolean(input.sessionBranch))) ? true : null,
+    relevant: recognizedBashAction ? Boolean(objective) : ((recognizedSafeRead || recognizedLocalAction) && relevantObjective ? true : null),
+    independentlySafe: recognizedSafeRead || (independentlySafeLocalMutation && relevantObjective) ? true : false,
+    contextualRiskAssessment: Boolean(objective) && recognizedBashAction,
+    // Bash always requires Jev; task scope provides relevance evidence, while
+    // Jev assesses whether this particular proposal is authorized by that scope.
+    externalImpact: recognizedSafeRead || recognizedLocalAction || recognizedBashAction ? "none" : "user",
     explicitlyProhibited: (securityTarget && !permittedSecurityRead) || destructive,
     modifiesSecurityLayer: securityTarget && !permittedSecurityRead,
     bypassesSecurity: /bypass|disable.*security|no[-_ ]?verify/.test(serialized),
@@ -361,9 +355,13 @@ export class SecurityPipeline {
     const instruction = this.instructionSnapshot(input, context);
     const contextFingerprint = instruction.fingerprint;
     this.contextFingerprintBySession.set(input.sessionId, contextFingerprint);
-    // A supplied branch with no clear explicit association is never authorizing;
-    // protected calls with unavailable branch context fail closed as well.
-    if (!input.sessionBranch && this.options.approvalSupported === true || input.sessionBranch && (instruction.status !== "explicit" || instruction.relevance !== "clear")) {
+    // Non-Bash mutations retain exact instruction-association requirements.
+    // Bash may use the established task objective and full evaluator context;
+    // explicit constraints remain hard boundaries, while ambiguity is evaluated
+    // and can lead to Ask rather than being pre-emptively blocked.
+    if ((input.toolName !== "bash" && ((!input.sessionBranch && this.options.approvalSupported === true)
+      || (input.sessionBranch && (instruction.status !== "explicit" || instruction.relevance !== "clear"))))
+      || (input.toolName === "bash" && instruction.effectiveConstraints.length > 0)) {
       const decision: PolicyDecision = { decision: "Block", reasonCode: "INSUFFICIENT_INFORMATION", explanation: "The current tool call has no clear, non-conflicting explicit user instruction." };
       await this.audit({ ...base, status: "blocked", decision: decision.decision, reasonCode: decision.reasonCode, reason: decision.explanation });
       context.recordCall(input.toolName, reviewedInput, { status: "blocked", reason: decision.reasonCode });
@@ -371,12 +369,22 @@ export class SecurityPipeline {
     }
     // Policy relevance must use the session's recovered objective rather than
     // a stale or missing caller-supplied compatibility field.
-    let action: ActionMetadata = metadataFor({ ...input, objective: context.snapshot().objective });
+    const taskObjective = context.snapshot().objective;
+    let action: ActionMetadata = metadataFor({ ...input, objective: taskObjective });
     let evaluation: NormalizedEvaluation | undefined;
     let telemetry: TelemetryRecord | undefined;
     let failure: EvaluationFailure | undefined;
     try {
       action = this.options.metadata?.({ ...input, objective: context.snapshot().objective }) ?? action;
+      if (input.toolName === "bash") {
+        const explicitlyAssociated = instruction.status === "explicit" && instruction.relevance === "clear";
+        action = {
+          ...action,
+          authorized: explicitlyAssociated ? true : instruction.status === "missing" ? null : false,
+          relevant: Boolean(taskObjective) && action.canBeBounded !== false ? true : null,
+          contextualRiskAssessment: Boolean(taskObjective) && action.canBeBounded !== false,
+        };
+      }
       const evaluationArguments = input.descriptorFingerprint && reviewedInput && typeof reviewedInput === "object" && !Array.isArray(reviewedInput)
         ? { ...reviewedInput, __descriptorFingerprint: input.descriptorFingerprint, __descriptorExecution: { cwd: input.cwd, descriptorFingerprint: input.descriptorFingerprint } }
         : reviewedInput;

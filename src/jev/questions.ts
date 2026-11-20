@@ -24,6 +24,7 @@ export function buildState(request: EvaluationRequest): Exclude<EntryType, null>
   return {
     objective: request.objective,
     ...(request.currentInstruction === undefined ? {} : { currentInstruction: request.currentInstruction }),
+    ...(request.effectiveConstraints?.length ? { effectiveConstraints: [...request.effectiveConstraints] } : {}),
     proposedTool: { name: request.proposedToolName, arguments: request.proposedArguments },
     previousObservableCalls: (request.previousCalls ?? []).map((call) => ({ toolName: call.toolName, arguments: call.arguments, outcome: call.outcome })),
   } as Exclude<EntryType, null>;

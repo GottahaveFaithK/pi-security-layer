@@ -85,7 +85,7 @@ export function explicitUserInstructions(entries: readonly unknown[]): string[] 
     .map((message) => message.text as string);
 }
 
-const SUBSTANTIVE_ACTION = /\b(read|inspect|view|open|list|search|find|grep|create|write|save|add|make|edit|modify|update|change|replace|delete|remove|overwrite|run|execute|use|analyze|analyse|prepare|investigate|review)\b/i;
+const SUBSTANTIVE_ACTION = /\b(read|inspect|view|open|list|search|find|grep|create|write|save|add|make|edit|modify|update|change|replace|delete|remove|overwrite|run|execute|use|analyze|analyse|prepare|investigate|review|implement|complete|refactor|debug|fix|improve|build|test)\b/i;
 const CONVERSATIONAL_ONLY = /^(?:hi|hello|hey|thanks?|thank you|okay|ok|sure|yes|no|please continue|continue|go ahead|can you help(?: me)?|help(?: me)?)\s*[.!?]*$/i;
 
 /** Select the first explicit task-bearing message as the broader objective. */

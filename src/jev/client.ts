@@ -53,6 +53,10 @@ function validateInput(request: EvaluationRequest): void {
   if ("currentInstruction" in request && (typeof request.currentInstruction !== "string" || !request.currentInstruction.trim() || request.currentInstruction.length > MAX_OBJECTIVE_LENGTH)) {
     throw new JevEvaluationError("invalid_input", `currentInstruction must be a non-empty string of at most ${MAX_OBJECTIVE_LENGTH} characters when provided.`);
   }
+  if ("effectiveConstraints" in request && (!Array.isArray(request.effectiveConstraints) || request.effectiveConstraints.length > 32
+    || request.effectiveConstraints.some((constraint) => typeof constraint !== "string" || !constraint.trim() || constraint.length > MAX_OBJECTIVE_LENGTH))) {
+    throw new JevEvaluationError("invalid_input", "effectiveConstraints must contain at most 32 non-empty strings within the objective length limit.");
+  }
   if ("previousCalls" in request && request.previousCalls === null) {
     throw new JevEvaluationError("invalid_input", "previousCalls must be an array when provided.");
   }
@@ -80,6 +84,7 @@ function validateInput(request: EvaluationRequest): void {
   const state = {
     objective: request.objective,
     ...(request.currentInstruction === undefined ? {} : { currentInstruction: request.currentInstruction }),
+    ...(request.effectiveConstraints?.length ? { effectiveConstraints: request.effectiveConstraints } : {}),
     proposedTool: { name: request.proposedToolName, arguments: request.proposedArguments },
     previousObservableCalls: calls.map((call) => ({ toolName: call?.toolName, arguments: call?.arguments, outcome: call?.outcome })),
   };

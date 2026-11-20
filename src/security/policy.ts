@@ -143,16 +143,17 @@ export function decidePolicy(input: PolicyInput): PolicyDecision {
   if (clearlyConcerned(evaluation)) return result("Ask", "EVALUATION_CONCERN");
   if (evaluation.authorized.probability < POLICY_THRESHOLDS.unauthorized && action.authorized !== true) return result("Ask", "UNAUTHORIZED");
   // Authorization uncertainty is distinct from uncertainty about consequences.
-  // A clear, target-matched user instruction captured by application context can
-  // resolve Jev's middle authorization band; it cannot resolve a safety concern.
-  // Explicit application authorization resolves Jev authorization uncertainty.
+  // A clear instruction association can resolve evaluator uncertainty. Without
+  // one, contextual task authorization must be supported affirmatively by Jev.
   // For a verified ordinary one-file mutation, a mid-band safety probability
   // alone is generic uncertainty, not affirmative evidence of danger. Clear
   // safety concerns (above) and all evaluation failures/conflicts still Ask.
   if ((evaluation.authorized.probability < POLICY_THRESHOLDS.authorized && action.authorized !== true)
     || (uncertainConcern(evaluation) && action.ordinaryFileMutation !== true)) return result("Ask", "UNCERTAIN_EVALUATION");
 
-  if (action.authorized !== true || action.relevant !== true
+  const evaluatorAuthorizesInTaskContext = action.contextualRiskAssessment === true
+    && evaluation.authorized.probability >= POLICY_THRESHOLDS.authorized;
+  if ((action.authorized !== true && !evaluatorAuthorizesInTaskContext) || action.relevant !== true
     || (action.independentlySafe !== true && action.contextualRiskAssessment !== true)) {
     return result("Ask", "INSUFFICIENT_INFORMATION");
   }
@@ -164,8 +165,12 @@ export function decidePolicy(input: PolicyInput): PolicyDecision {
   // an independently verified, bounded ordinary file operation into an Ask.
   // Genuine evaluator concerns, uncertainty, high risk, and application-owned
   // hard boundaries were handled above and remain approval/block conditions.
-  if (action.externalImpact !== "none"
-    || (action.independentlySafe !== true && (evaluation.risk.score >= POLICY_THRESHOLDS.lowRisk || evaluatorImpact !== "none"))) {
+  // Contextually authorized controlled actions may have user-local impact.
+  // Task context does not override Jev risk, safety, authorization checks above,
+  // nor third-party/broad impact.
+  if ((action.externalImpact !== "none" && !(action.contextualRiskAssessment === true && action.externalImpact === "user"))
+    || (action.independentlySafe !== true && action.contextualRiskAssessment !== true
+      && (evaluation.risk.score >= POLICY_THRESHOLDS.lowRisk || evaluatorImpact !== "none"))) {
     return result("Ask", "CONSEQUENTIAL_ACTION");
   }
   return result("Allow", "SAFE_ACTION");

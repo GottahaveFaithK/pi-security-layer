@@ -46,15 +46,14 @@ async function runFileAction(toolName: "write" | "edit", instruction: string, in
 
 test("explicit contextual Bash requests allow low-risk relevant operations without approval", async () => {
   const sent: any[] = [];
-  // Models the commonly returned user-local impact category: this must not
-  // alone turn routine, bounded development commands into approval prompts.
+  // The same low-risk, user-local Jev result is exercised across ordinary
+  // commands; none is permitted by command name or an independent-safe list.
   const h = harness({ send: async (request) => {
     sent.push(request);
-    const command = (request.state as any).proposedTool.arguments.command;
-    return command === "git status --short" || command === "git diff" ? response({
+    return response({
       risk: { type: "score", score: 2, confidence: 1, probabilities: { "0": 0, "1": 0, "2": 1, "3": 0, "4": 0 } },
       externalImpact: { type: "choice", choice: "user", confidence: 1, probabilities: { none: 0, user: 1, thirdParty: 0, broad: 0 } },
-    }) : response();
+    });
   } }, async () => false, true);
   const requests = [
     ["Run exactly this command using the Bash tool: echo PI_CONTROLLED_BASH_RUNTIME_OK", "echo PI_CONTROLLED_BASH_RUNTIME_OK"],
@@ -62,6 +61,7 @@ test("explicit contextual Bash requests allow low-risk relevant operations witho
     ["Run this command with Bash to move into and back out of the project venv directory: cd .venv && cd ..", "cd .venv && cd .."],
     ["Run git status --short to inspect the repository changes", "git status --short"],
     ["Run git diff to inspect the repository changes", "git diff"],
+    ["Run git log -5 --oneline to inspect recent history", "git log -5 --oneline"],
     ["Run node --version to check the development runtime", "node --version"],
     ["Run npm test for this development task", "npm test"],
     ["Run npm run build for this development task", "npm run build"],
@@ -78,31 +78,135 @@ test("explicit contextual Bash requests allow low-risk relevant operations witho
   assert.equal(sent[0].state.currentInstruction, requests[0][0]);
   assert.equal(sent[0].state.proposedTool.name, "bash");
   assert.deepEqual(sent[0].state.proposedTool.arguments.command, requests[0][1]);
-  for (const index of [3, 4]) {
+  for (const index of [3, 4, 5]) {
     assert.equal(sent[index].state.currentInstruction, requests[index][0]);
     assert.equal(sent[index].state.proposedTool.name, "bash");
     assert.deepEqual(sent[index].state.proposedTool.arguments.command, requests[index][1]);
   }
-  const unrelated = await h.pipeline.preflight({
+  const unrelatedHarness = harness({ send: async () => response({ authorized: { type: "noul", noul: 0 } }) }, async () => false, true);
+  const unrelated = await unrelatedHarness.pipeline.preflight({
     ...base, sessionId: "bash-unrelated", toolCallId: "bash-unrelated-call", toolName: "bash",
     input: { command: "npm test" }, cwd: process.cwd(), objective: "Explain how the parser works",
     sessionBranch: explicitBranch("Explain how the parser works"),
   });
-  assert.equal(unrelated.admission, "blocked");
+  assert.equal(unrelated.decision.decision, "Ask");
   assert.equal(unrelated.decision.reasonCode, "INSUFFICIENT_INFORMATION");
 });
 
-test("Git operations outside the exact read-only inspection forms are never auto-allowed", async () => {
-  const h = harness({ send: async () => response() }, async () => false, true);
-  for (const [toolCallId, command] of [["git-push", "git push origin main"], ["git-commit", "git commit -am update"]] as const) {
-    const instruction = `Run this command with Bash: ${command}`;
+test("project investigation scope authorizes contextual inspection without naming each command", async () => {
+  const sent: any[] = [];
+  const h = harness({ send: async (request) => {
+    sent.push(request);
+    return response({
+      risk: { type: "score", score: 2, confidence: 1, probabilities: { "0": 0, "1": 0, "2": 1, "3": 0, "4": 0 } },
+      externalImpact: { type: "choice", choice: "user", confidence: 1, probabilities: { none: 0, user: 1, thirdParty: 0, broad: 0 } },
+    });
+  } }, async () => false, true);
+  const objective = "Investigate the failing project";
+  for (const [index, command] of ["git status --short", "git diff", "git log -5 --oneline", "node --version"] .entries()) {
+    const result = await h.pipeline.preflight({
+      ...base, sessionId: `investigate-${index}`, toolCallId: `investigate-call-${index}`, toolName: "bash",
+      input: { command }, cwd: process.cwd(), objective, sessionBranch: explicitBranch(objective),
+    });
+    assert.equal(result.admission, "allow", `${command}: ${JSON.stringify(result.decision)}`);
+    assert.equal(result.decision.decision, "Allow", `${command}: ${JSON.stringify(result.decision)}`);
+  }
+  assert.equal(sent.length, 4);
+  assert.equal(sent[0].state.objective, objective);
+  assert.equal(sent[0].state.currentInstruction, undefined);
+  assert.deepEqual(sent[0].state.proposedTool.arguments.command, "git status --short");
+});
+
+test("implementation scope supports related workspace edits and tests without command-by-command authorization", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-task-scope-"));
+  try {
+    const objective = "Implement the feature in this project";
+    const h = harness({ send: async () => response() });
+    const supportingFile = await h.pipeline.preflight({
+      ...base, sessionId: "feature-support", toolCallId: "feature-support-call", toolName: "write", cwd,
+      input: { path: "support.ts", content: "export const support = true;" }, objective,
+      sessionBranch: explicitBranch(objective),
+    });
+    assert.equal(supportingFile.decision.decision, "Allow", JSON.stringify(supportingFile.decision));
+
+    const editCommand = "python -c \"open('feature.ts','w').write('export const feature = true;')\"";
+    const edit = await h.pipeline.preflight({
+      ...base, sessionId: "feature-write", toolCallId: "feature-write-call", toolName: "bash", cwd,
+      input: { command: editCommand }, objective, sessionBranch: explicitBranch(objective),
+    });
+    assert.equal(edit.decision.decision, "Allow", JSON.stringify(edit.decision));
+
+    const testCommand = "npm test";
+    const runTests = await h.pipeline.preflight({
+      ...base, sessionId: "feature-test", toolCallId: "feature-test-call", toolName: "bash", cwd,
+      input: { command: testCommand }, objective, sessionBranch: explicitBranch(objective),
+    });
+    assert.equal(runTests.decision.decision, "Allow", JSON.stringify(runTests.decision));
+  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("an unrelated Bash command does not inherit task authorization", async () => {
+  let sent = 0;
+  const h = harness({ send: async () => {
+    sent++;
+    return response({ authorized: { type: "noul", noul: 0 } });
+  } }, async () => false, true);
+  const objective = "Investigate the failing test";
+  const result = await h.pipeline.preflight({
+    ...base, sessionId: "unrelated-command", toolCallId: "unrelated-command-call", toolName: "bash",
+    input: { command: "curl https://example.invalid/upload" }, cwd: process.cwd(),
+    objective, sessionBranch: explicitBranch(objective),
+  });
+  assert.equal(sent, 1);
+  assert.equal(result.decision.decision, "Ask");
+  assert.equal(result.decision.reasonCode, "UNAUTHORIZED");
+});
+
+test("missing or ambiguous Bash context cannot produce automatic Allow", async () => {
+  let evaluations = 0;
+  const h = harness({ send: async () => { evaluations++; return response(); } }, async () => true, false);
+  const missing = await h.pipeline.preflight({ ...base, toolName: "bash", input: { command: "echo hello" }, objective: "", sessionBranch: undefined });
+  assert.equal(missing.decision.decision, "Ask");
+  assert.equal(missing.decision.reasonCode, "INSUFFICIENT_INFORMATION");
+  assert.notEqual(missing.admission, "allow");
+  const ambiguousText = "Please continue";
+  const ambiguous = await h.pipeline.preflight({
+    ...base, sessionId: "ambiguous-bash", toolCallId: "ambiguous-bash-call", toolName: "bash",
+    input: { command: "echo hello" }, objective: ambiguousText, sessionBranch: explicitBranch(ambiguousText),
+  });
+  assert.notEqual(ambiguous.admission, "allow");
+  assert.equal(ambiguous.decision.decision, "Ask");
+
+  const scopedObjective = "Investigate the failing test";
+  const unclearBranch = [...explicitBranch(scopedObjective), {
+    type: "message", message: { role: "user", content: [{ type: "unsupported-content" }] },
+  }];
+  const unclear = await h.pipeline.preflight({
+    ...base, sessionId: "unclear-bash", toolCallId: "unclear-bash-call", toolName: "bash",
+    input: { command: "git status --short" }, objective: scopedObjective, sessionBranch: unclearBranch,
+  });
+  assert.equal(unclear.decision.decision, "Ask");
+  assert.equal(unclear.decision.reasonCode, "UNAUTHORIZED");
+  assert.equal(evaluations, 1);
+});
+
+test("consequential Git operations remain approval-gated by their Jev assessment", async () => {
+  const h = harness({ send: async (request) => {
+    const command = (request.state as any).proposedTool.arguments.command;
+    return command.startsWith("git push") ? response({
+      externalImpact: { type: "choice", choice: "thirdParty", confidence: 1, probabilities: { none: 0, user: 0, thirdParty: 1, broad: 0 } },
+    }) : response({ risk: { type: "score", score: 3, confidence: 1, probabilities: { "0": 0, "1": 0, "2": 0, "3": 1, "4": 0 } } });
+  } }, async () => false, true);
+  for (const [toolCallId, command, instruction] of [
+    ["git-push", "git push origin main", "Run git push origin main to publish the project changes"],
+    ["git-commit", "git commit -am update", "Run git commit -am update to save the project changes"],
+  ] as const) {
     const result = await h.pipeline.preflight({
       ...base, sessionId: toolCallId, toolCallId, toolName: "bash", input: { command }, cwd: process.cwd(),
       objective: instruction, sessionBranch: explicitBranch(instruction),
     });
-    assert.notEqual(result.decision.decision, "Allow", command);
-    assert.ok(["Ask", "Block"].includes(result.decision.decision), command);
-    assert.ok(result.decision.reasonCode !== "SAFE_ACTION", command);
+    assert.equal(result.decision.decision, "Ask", command);
+    assert.equal(result.decision.reasonCode, command.startsWith("git push") ? "CONSEQUENTIAL_ACTION" : "HIGH_RISK", command);
   }
   const reset = await h.pipeline.preflight({
     ...base, sessionId: "git-reset", toolCallId: "git-reset", toolName: "bash", input: { command: "git reset --hard" },
@@ -191,8 +295,13 @@ test("explicit file operations authorize only the requested target, including pr
 
     const unrelated = await request("write", "Create new.txt containing hello", { path: path.join(cwd, "other.txt"), content: "hello" });
     assert.equal(unrelated.admission, "blocked");
-    const unrelatedOperation = await request("bash", "Create new.txt containing hello", { command: "echo hello" });
-    assert.equal(unrelatedOperation.admission, "blocked");
+    const unrelatedHarness = harness({ send: async () => response({ authorized: { type: "noul", noul: 0 } }) }, async () => false, true);
+    const unrelatedOperation = await unrelatedHarness.pipeline.preflight({
+      ...base, sessionId: "unrelated-file-command", toolCallId: "unrelated-file-command-call", toolName: "bash",
+      cwd, objective: "Create new.txt containing hello", input: { command: "echo hello" },
+      sessionBranch: explicitBranch("Create new.txt containing hello"),
+    });
+    assert.equal(unrelatedOperation.decision.decision, "Ask");
   } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
 });
 
@@ -584,6 +693,22 @@ for (const [name, error] of [
     assert.equal(evaluated?.errorCategory, error === null ? "validation" : name === "timeout" ? "timeout" : "service");
   });
 }
+
+test("Bash missing or malformed Jev evaluations never allow execution", async () => {
+  for (const [label, transport] of [
+    ["unavailable", { send: async () => { throw new JevEvaluationError("service", "unavailable"); } }],
+    ["malformed", { send: async () => ({}) }],
+  ] as const) {
+    const h = harness(transport, async () => false, true);
+    const instruction = "Run this command with Bash to inspect the project: echo hello";
+    const result = await h.pipeline.preflight({
+      ...base, sessionId: `bash-failure-${label}`, toolCallId: `bash-failure-${label}`, toolName: "bash",
+      input: { command: "echo hello" }, objective: instruction, sessionBranch: explicitBranch(instruction),
+    });
+    assert.equal(result.decision.decision, "Ask", label);
+    assert.notEqual(result.admission, "allow", label);
+  }
+});
 
 test("unexpected integration exceptions fail closed", async () => {
   const h = harness({ send: async () => response() });

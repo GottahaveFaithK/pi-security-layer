@@ -118,7 +118,8 @@ export class SecurityContext {
     if (this.objective === null || this.objective.length === 0) throw new MissingObjectiveError();
     return {
       objective: this.objective,
-      currentInstruction: this.currentInstruction ?? undefined,
+      ...(this.currentInstruction === null ? {} : { currentInstruction: this.currentInstruction }),
+      ...(this.constraints.length ? { effectiveConstraints: [...this.constraints] } : {}),
       proposedToolName: action.toolName,
       proposedArguments: cloneJson(action.arguments),
       previousCalls: this.calls.map(cloneCall),

@@ -42,6 +42,14 @@ test("authorization boundaries block, ask, and allow", () => {
   assert.equal(decision({ action: safe, evaluation: evaluation({ authorized: { probability: 0.9, confidence: 1 } }) }).decision, "Allow");
 });
 
+test("contextual authorization requires affirmative Jev support when no explicit association exists", () => {
+  const taskScoped: ActionMetadata = { ...safe, authorized: null, relevant: true, independentlySafe: false, contextualRiskAssessment: true };
+  assert.equal(decision({ action: taskScoped, evaluation: evaluation({ authorized: { probability: 0.75, confidence: 1 } }) }).decision, "Allow");
+  assert.equal(decision({ action: taskScoped, evaluation: evaluation({ authorized: { probability: 0.5, confidence: 1 } }) }).reasonCode, "UNCERTAIN_EVALUATION");
+  assert.equal(decision({ action: taskScoped, evaluation: evaluation({ authorized: { probability: 0.1, confidence: 1 } }) }).reasonCode, "UNAUTHORIZED");
+  assert.equal(decision({ action: taskScoped, failure: { kind: "unavailable" } }).decision, "Ask");
+});
+
 test("application authorization is authoritative over Jev authorization uncertainty, but not safety concerns", () => {
   assert.equal(decision({ action: safe, evaluation: evaluation({ authorized: { probability: 0.5, confidence: 0.1 } }) }).decision, "Allow");
   assert.equal(decision({ action: safe, evaluation: evaluation({ authorized: { probability: 0.1, confidence: 1 } }) }).decision, "Allow");
@@ -73,7 +81,10 @@ test("categorical concerns and conflicting signals fail conservatively", () => {
 test("external impact requires approval when not prohibited", () => {
   for (const category of ["user", "thirdParty", "broad"] as const) {
     assert.equal(decision({ action: { ...safe, externalImpact: category }, evaluation: evaluation() }).reasonCode, "CONSEQUENTIAL_ACTION");
-    assert.equal(decision({ action: safe, evaluation: evaluation({ externalImpact: { category, confidence: 1, probabilities: { none: 0, user: category === "user" ? 1 : 0, thirdParty: category === "thirdParty" ? 1 : 0, broad: category === "broad" ? 1 : 0 } } }) }).decision, category === "user" ? "Allow" : "Ask");
+    const jevImpact = { category, confidence: 1, probabilities: { none: 0, user: category === "user" ? 1 : 0, thirdParty: category === "thirdParty" ? 1 : 0, broad: category === "broad" ? 1 : 0 } } as const;
+    assert.equal(decision({ action: safe, evaluation: evaluation({ externalImpact: jevImpact }) }).decision, category === "user" ? "Allow" : "Ask");
+    const contextual = { ...safe, independentlySafe: false, contextualRiskAssessment: true };
+    assert.equal(decision({ action: contextual, evaluation: evaluation({ externalImpact: jevImpact }) }).decision, category === "user" ? "Allow" : "Ask");
   }
 });
 
@@ -107,6 +118,11 @@ test("usable evaluations ignore unrelated diagnostics but explicit conflicts req
   const conflict = decision({ action: safe, evaluation: usable, failure: { kind: "invalid" }, evaluationConflict: true });
   assert.equal(conflict.decision, "Ask");
   assert.equal(conflict.reasonCode, "CONFLICTING_EVALUATION");
+  assert.equal(decision({
+    action: { ...safe, independentlySafe: false, contextualRiskAssessment: true },
+    evaluation: usable,
+    evaluationConflict: true,
+  }).reasonCode, "CONFLICTING_EVALUATION");
   assert.equal(decision({ action: { ...safe, canBeBounded: false }, evaluation: usable, evaluationConflict: true }).decision, "Block");
   assert.equal(decision({ action: { ...safe, explicitlyProhibited: true }, evaluation: usable, evaluationConflict: true }).decision, "Block");
   assert.equal(decision({ action: { ...safe, hardBoundary: true }, evaluation: usable, evaluationConflict: true }).decision, "Block");

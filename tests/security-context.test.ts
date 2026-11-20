@@ -76,6 +76,7 @@ test("keeps instruction association separate from authorization and preserves co
   const snapshot = context.snapshot();
   assert.equal(snapshot.currentInstruction, "Edit the project");
   assert.deepEqual(snapshot.constraints, ["Do not modify generated files"]);
+  assert.deepEqual(context.buildEvaluationRequest({ toolName: "bash", arguments: { command: "npm test" } }).effectiveConstraints, ["Do not modify generated files"]);
   assert.equal(snapshot.authorization, "unknown");
 });
 

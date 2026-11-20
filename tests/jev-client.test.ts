@@ -26,6 +26,17 @@ test("submits all questions once and returns normalized result plus telemetry", 
   assert.equal("providerResponse" in result, false);
 });
 
+test("includes established task constraints in contextual evaluation state", async () => {
+  const transport = new Fake(response());
+  const scoped = { ...request, currentInstruction: "Investigate the project", effectiveConstraints: ["Do not modify generated files"] };
+  await new JevClient(transport).evaluate(scoped);
+  assert.deepEqual((transport.sent as any).state.effectiveConstraints, scoped.effectiveConstraints);
+  await assert.rejects(
+    () => new JevClient(new Fake(response())).evaluate({ ...request, effectiveConstraints: [""] }),
+    (error: JevEvaluationError) => error.category === "invalid_input",
+  );
+});
+
 test("rejects missing, invalid, and incomplete answers", async () => {
   for (const bad of [response({ answers: {}}), response({ answers: { ...response().answers, risk: { type: "score", score: 9, confidence: 1 }}}), response({ answers: { ...response().answers, externalImpact: { type: "choice", choice: "unknown", confidence: 1, probabilities: {} }}})]) {
     await assert.rejects(() => new JevClient(new Fake(bad)).evaluate(request), (error: JevEvaluationError) => error.category === "validation" && error.telemetry?.status === "failure");
