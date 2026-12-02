@@ -2,7 +2,7 @@ import type { AgentToolResult, AgentToolUpdateCallback } from "@earendil-works/p
 import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { JsonValue } from "../jev/types.js";
 import { actionFingerprint, isValidApprovalAction } from "./approval.js";
-import { extractObjective, SecurityPipeline, type PipelineInput } from "./pipeline.js";
+import { extractObjective, SecurityPipeline, type PipelineInput, type TrustedExecutionBoundary } from "./pipeline.js";
 
 function snapshot(value: unknown): JsonValue {
   return JSON.parse(JSON.stringify(value)) as JsonValue;
@@ -16,6 +16,19 @@ function freeze(value: unknown): void {
 
 export interface SecurityWrappedToolOptions {
   pipeline: SecurityPipeline;
+  /** Host-owned execution facts for custom/unfamiliar tools. */
+  executionBoundary?: TrustedExecutionBoundary | ((input: PipelineInput) => TrustedExecutionBoundary | undefined);
+  /** Registry owned by the current extension registration. */
+  registry?: SecurityToolRegistry;
+}
+
+/** Registration-local identity prevents one extension instance from trusting a
+ * later replacement merely because it reuses a tool name. */
+export type SecurityToolRegistry = Set<string>;
+export function createSecurityToolRegistry(): SecurityToolRegistry { return new Set<string>(); }
+const defaultRegistry = createSecurityToolRegistry();
+export function isSecurityWrappedTool(name: string, registry: SecurityToolRegistry = defaultRegistry): boolean {
+  return registry.has(name);
 }
 
 /**
@@ -27,6 +40,7 @@ export function createSecurityWrappedTool<TDetails = unknown, TState = unknown>(
   original: ToolDefinition<any, TDetails, TState>,
   options: SecurityWrappedToolOptions,
 ): ToolDefinition<any, TDetails, TState> {
+  (options.registry ?? defaultRegistry).add(original.name);
   return {
     ...original,
     async execute(toolCallId: string, params: any, signal: AbortSignal | undefined, onUpdate: AgentToolUpdateCallback<TDetails> | undefined, ctx: ExtensionToolContext): Promise<AgentToolResult<TDetails>> {
@@ -53,6 +67,10 @@ export function createSecurityWrappedTool<TDetails = unknown, TState = unknown>(
           },
           getCurrentSessionId: () => ctx.sessionManager.getSessionId(),
         };
+        const boundary = typeof options.executionBoundary === "function"
+          ? options.executionBoundary(base)
+          : options.executionBoundary;
+        if (boundary) base.executionBoundary = boundary;
         if (!isValidApprovalAction(base)) throw new Error("invalid execution identity");
       } catch {
         base = {

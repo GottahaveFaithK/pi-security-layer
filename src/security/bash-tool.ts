@@ -4,7 +4,7 @@ import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-co
 import { bashApprovalDisplay, buildBashDescriptor } from "./bash-descriptor.js";
 import { BashExecutor } from "./bash-executor.js";
 import { actionFingerprint } from "./approval.js";
-import { extractObjective, type AuditWriter, type SecurityPipeline } from "./pipeline.js";
+import { extractObjective, type AuditWriter, type SecurityPipeline, type TrustedExecutionBoundary } from "./pipeline.js";
 
 export function createControlledBashTool(cwd: string, pipeline: SecurityPipeline, audit: AuditWriter, enabled = false): ToolDefinition<any, any, any> {
   const original = createBashToolDefinition(cwd) as ToolDefinition<any, any, any>;
@@ -13,7 +13,7 @@ export function createControlledBashTool(cwd: string, pipeline: SecurityPipeline
     async execute(toolCallId: string, params: { command: string; timeout?: number }, signal: AbortSignal | undefined, onUpdate: AgentToolUpdateCallback<any> | undefined, ctx: ExtensionToolContext): Promise<AgentToolResult<any>> {
       if (!enabled) return { content: [{ type: "text", text: "Security layer blocked bash: controlled Bash is disabled by host configuration." }], isError: true, details: { securityBlocked: true, reasonCode: "CONTROLLED_BASH_DISABLED" } };
       let descriptor;
-      try { descriptor = buildBashDescriptor({ sessionId: ctx.sessionManager.getSessionId(), toolCallId, command: params.command, cwd: ctx.cwd, timeoutSeconds: params.timeout, environment: process.env }); }
+      try { descriptor = buildBashDescriptor({ sessionId: ctx.sessionManager.getSessionId(), toolCallId, command: params.command, cwd: ctx.cwd, timeoutSeconds: params.timeout ?? 120, environment: process.env }); }
       catch { return { content: [{ type: "text", text: "Security layer blocked bash: controlled shell unavailable or invalid descriptor." }], isError: true, details: { securityBlocked: true, reasonCode: "UNSUPPORTED_SHELL" } }; }
       let input: { command: string; timeout?: number } = { command: typeof params?.command === "string" ? params.command : "", ...(typeof params?.timeout === "number" ? { timeout: params.timeout } : {}) };
       let branch: readonly unknown[];
@@ -24,7 +24,13 @@ export function createControlledBashTool(cwd: string, pipeline: SecurityPipeline
         await pipeline.recordUnexpected({ sessionId: descriptor.sessionId, toolCallId, toolName: "bash", input, cwd: descriptor.cwd }, "Instruction context unavailable.");
         return { content: [{ type: "text", text: "Security layer blocked bash: the current instruction context is unavailable." }], isError: true, details: { securityBlocked: true, reasonCode: "INSUFFICIENT_INFORMATION" } };
       }
-      const pipelineInput = { sessionId: descriptor.sessionId, toolCallId, toolName: "bash", input, cwd: descriptor.cwd, descriptorFingerprint: descriptor.fingerprint, approvalDisplay: bashApprovalDisplay(descriptor), objective: extractObjective(branch), sessionBranch: branch, hasUI: ctx.hasUI, confirm: (title: string, message: string, opts?: { timeout?: number }) => ctx.ui.confirm(title, message, opts), chooseApproval: async (title: string, message: string, opts?: { timeout?: number }) => { if (typeof (ctx.ui as any).select !== "function") return (await ctx.ui.confirm(title, message, opts)) ? { mode: "once" as const } : { mode: "deny" as const }; const choice = await ctx.ui.select(title, ["Approve this exact command once", "Deny"], opts); return choice === "Approve this exact command once" ? { mode: "once" as const } : { mode: "deny" as const }; }, getCurrentSessionId: () => ctx.sessionManager.getSessionId() };
+      const executionBoundary: TrustedExecutionBoundary = {
+        wrapperId: "controlled-bash:v1", argumentsValidated: true, targetResolved: true,
+        inputLimitBytes: 64 * 1024, outputLimitBytes: 512 * 1024, timeoutMs: Math.max(1, (descriptor.effectiveDeadlineMs ?? (Date.now() + 120_000)) - Date.now()),
+        cancellation: descriptor.cancellation, descriptorFingerprint: descriptor.fingerprint,
+        shellPath: descriptor.shellPath, processTree: descriptor.processTree,
+      };
+      const pipelineInput = { sessionId: descriptor.sessionId, toolCallId, toolName: "bash", input, cwd: descriptor.cwd, descriptorFingerprint: descriptor.fingerprint, executionBoundary, approvalDisplay: bashApprovalDisplay(descriptor), objective: extractObjective(branch), sessionBranch: branch, hasUI: ctx.hasUI, confirm: (title: string, message: string, opts?: { timeout?: number }) => ctx.ui.confirm(title, message, opts), chooseApproval: async (title: string, message: string, opts?: { timeout?: number }) => { if (typeof (ctx.ui as any).select !== "function") return (await ctx.ui.confirm(title, message, opts)) ? { mode: "once" as const } : { mode: "deny" as const }; const choice = await ctx.ui.select(title, ["Approve this exact command once", "Deny"], opts); return choice === "Approve this exact command once" ? { mode: "once" as const } : { mode: "deny" as const }; }, getCurrentSessionId: () => ctx.sessionManager.getSessionId() };
       let result;
       try {
         result = await pipeline.preflight(pipelineInput);

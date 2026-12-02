@@ -3,7 +3,7 @@ import { createEditToolDefinition, createReadToolDefinition, createWriteToolDefi
 import { createFileAuditWriter } from "./audit.js";
 import { extractObjective, SecurityPipeline } from "./pipeline.js";
 import { isTaskClarification } from "./instruction-context.js";
-import { createSecurityWrappedTool } from "./tool-override.js";
+import { createSecurityToolRegistry, createSecurityWrappedTool, isSecurityWrappedTool, type SecurityToolRegistry } from "./tool-override.js";
 import { createControlledBashTool } from "./bash-tool.js";
 import { createSelfProtectionPolicy } from "./self-protection.js";
 import { EmpiricalSessionMetrics } from "./empirical-data.js";
@@ -26,16 +26,21 @@ export function objectiveFromIncomingPrompt(branch: readonly unknown[], prompt: 
   }]);
 }
 
-export function createToolCallHandler() {
+export function createToolCallHandler(registry?: SecurityToolRegistry) {
   return async (event: ToolCallEvent) => {
-    if (SUPPORTED_TOOLS.has(event.toolName)) return undefined;
-    return { block: true, reason: `The security layer does not support the ${event.toolName} tool path.` };
+    // A tool name is not evidence of safety. Built-ins and custom tools are
+    // admitted here only when their execute() path was registered through the
+    // security wrapper, which supplies the pipeline with trusted boundary
+    // facts. An unwrapped host tool fails closed rather than bypassing Jev.
+    if (SUPPORTED_TOOLS.has(event.toolName) || isSecurityWrappedTool(event.toolName, registry)) return undefined;
+    return { block: true, reason: `The security layer does not support ${event.toolName} without a trusted execution boundary.` };
   };
 }
 
 export default function securityLayer(pi: ExtensionAPI): void {
   const metrics = new EmpiricalSessionMetrics(() => process.cwd());
   const fileAudit = createFileAuditWriter(() => process.cwd());
+  const registry = createSecurityToolRegistry();
   const pipeline = new SecurityPipeline({
     audit: async (record) => { metrics.observe(record); await fileAudit(record); },
     approvalSupported: true,
@@ -58,10 +63,10 @@ export default function securityLayer(pi: ExtensionAPI): void {
     createWriteToolDefinition(cwd),
     createEditToolDefinition(cwd),
   ] as any[]) {
-    pi.registerTool(createSecurityWrappedTool(original, { pipeline }));
+    pi.registerTool(createSecurityWrappedTool(original, { pipeline, registry }));
   }
   pi.registerTool(createControlledBashTool(cwd, pipeline, createFileAuditWriter(() => process.cwd()), controlledBashEnabled()) as any);
-  pi.on("tool_call", createToolCallHandler());
+  pi.on("tool_call", createToolCallHandler(registry));
   pi.on("session_start", (_event, ctx) => {
     const sessionId = ctx.sessionManager.getSessionId();
     metrics.start(sessionId);

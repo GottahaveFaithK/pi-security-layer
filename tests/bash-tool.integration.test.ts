@@ -80,6 +80,7 @@ test("Bash approval UI offers exact one-call approval only, never a reusable sco
   const scopeResult = await guardedPipeline.preflight({
     sessionId: "integration-session", toolCallId: "scope-rejected", toolName: "bash",
     cwd: process.cwd(), input: { command: "echo must-not-run" }, descriptorFingerprint: "descriptor-binding",
+    executionBoundary: { wrapperId: "controlled-bash:v1", argumentsValidated: true, targetResolved: true, inputLimitBytes: 64 * 1024, outputLimitBytes: 512 * 1024, timeoutMs: 30_000, cancellation: "signal", descriptorFingerprint: "descriptor-binding", shellPath: process.execPath, processTree: "none" },
     objective: "run this command", sessionBranch: branch, hasUI: true,
     confirm: async () => true, chooseApproval: async () => ({ mode: "scope" }),
   });

@@ -11,10 +11,10 @@ The Phase 3 components are deliberately separate from Pi interception and do not
 The policy returns exactly `Allow`, `Ask`, or `Block`. Deterministic policy owns permanent security invariants; Jev is the semantic evaluator of relevance and justification for ordinary bounded actions. Application metadata is advisory unless it identifies a hard boundary.
 
 - Risk `< 2` is low, `2 <= risk < 3` consequential and approval-gated, and `risk >= 3` high and approval-gated.
-- Evaluator authorization `< .25` is clearly unauthorized; `.25 <= p < .75` is uncertain; `p >= .75` is clear. Uncertainty and rejection never automatically allow.
+- Evaluator authorization `< .25` is clearly unauthorized and maps to `Ask` with `UNAUTHORIZED`; `.25 <= p < .75` maps to `Ask` with `UNCERTAIN_EVALUATION`; `p >= .75` is eligible for the remaining risk, concern, and impact checks, not automatic permission. Uncertainty and rejection never automatically allow.
 - Any Jev categorical concern at or above `.25` requires approval, including security-modification concerns.
 - Hard-boundary violations, security-layer modification/bypass, explicit prohibitions, workspace escapes, destructive operations, and prohibited transmission block before Jev or approval can override them.
-- Every ordinary action that passes deterministic boundaries must receive a usable Jev evaluation before automatic permission. Exact natural-language verb, noun, filename, or instruction association is not a prerequisite.
+- Every ordinary bounded action that passes deterministic boundaries must receive a usable Jev evaluation before automatic permission, exactly once per preflight. Boundedness is established from the actual execution boundary and finite arguments, not recognized categories or language heuristics. Exact natural-language verb, noun, filename, or instruction association is not a prerequisite.
 
 Failures (`unavailable`, `timeout`, `invalid`, and `insufficient`) have stable reason codes and never allow automatically. A bounded action with no usable evaluation may follow the existing explicit approval contract, but it cannot silently fall back to `Allow`. A usable evaluation may be processed alongside unrelated diagnostics; callers mark `evaluationConflict` only when they can establish contradictory or internally inconsistent usable results. The legacy `SAFE_FALLBACK` reason code is retained only for compatibility and is not emitted by the current decision path.
 

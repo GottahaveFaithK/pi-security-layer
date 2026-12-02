@@ -22,15 +22,52 @@ export interface PipelineInput {
   getCurrentSessionId?: () => string;
   /** Complete descriptor identity for controlled process actions. */
   descriptorFingerprint?: string;
+  /** Host-owned execution facts captured by the final tool wrapper. */
+  executionBoundary?: TrustedExecutionBoundary;
   approvalDisplay?: string;
   taskId?: string;
 }
 export interface PipelineResult { admission: "allow" | "ask-approved" | "ask-rejected" | "blocked"; decision: PolicyDecision; telemetry?: TelemetryRecord; failure?: EvaluationFailure; actionFingerprint?: string; finalActionVerified?: boolean; }
 export type AuditWriter = (record: AuditRecord) => Promise<void>;
+export interface TrustedExecutionBoundary {
+  /** Host-owned identity for the wrapper that will execute the proposed call. */
+  wrapperId: string;
+  /** The host has validated the exact arguments against that wrapper's schema. */
+  argumentsValidated: boolean;
+  /** The host has resolved all targets/scope relevant to the exact arguments. */
+  targetResolved: boolean;
+  /** Finite execution limits established by the trusted wrapper. */
+  inputLimitBytes: number;
+  outputLimitBytes: number;
+  timeoutMs: number;
+  cancellation: "signal" | "none";
+  /** Required for controlled process actions. */
+  descriptorFingerprint?: string;
+  shellPath?: string;
+  processTree?: "taskkill" | "process-group" | "none";
+}
+
+function validTrustedBoundary(input: PipelineInput, boundary: TrustedExecutionBoundary | undefined, serialized: string): boolean {
+  if (!boundary || typeof boundary.wrapperId !== "string" || !boundary.wrapperId.trim()
+    || boundary.argumentsValidated !== true || boundary.targetResolved !== true
+    || !Number.isFinite(boundary.inputLimitBytes) || boundary.inputLimitBytes <= 0
+    || !Number.isFinite(boundary.outputLimitBytes) || boundary.outputLimitBytes <= 0
+    || !Number.isFinite(boundary.timeoutMs) || boundary.timeoutMs <= 0
+    || (boundary.cancellation !== "signal" && boundary.cancellation !== "none")
+    || Buffer.byteLength(serialized, "utf8") > boundary.inputLimitBytes) return false;
+  if (input.toolName !== "bash") return true;
+  return input.descriptorFingerprint !== undefined
+    && boundary.descriptorFingerprint === input.descriptorFingerprint
+    && typeof boundary.shellPath === "string" && path.isAbsolute(boundary.shellPath)
+    && (boundary.processTree === "taskkill" || boundary.processTree === "process-group" || boundary.processTree === "none");
+}
+
 export interface PipelineOptions {
   client?: JevClient;
   approvalTtlMs?: number;
   audit: AuditWriter;
+  /** Supplies host-trusted execution facts for tools without built-in wrappers. */
+  trustedExecutionBoundary?: (input: PipelineInput) => TrustedExecutionBoundary | undefined;
   metadata?: (input: PipelineInput) => ActionMetadata;
   /** Supplies the exact action at the execution boundary. Admission is fail-closed without it. */
   verifyFinalAction?: (input: PipelineInput) => Pick<ApprovalActionShape, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input"> | Promise<Pick<ApprovalActionShape, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input"> | undefined>;
@@ -76,26 +113,93 @@ function isOutsideWorkspacePath(cwd: string, target: string): boolean {
   }
 }
 
-function bashPathReferences(command: string): string[] {
-  const references: string[] = [];
-  // Keep quoted operands intact and also inspect unquoted shell tokens. This
-  // catches reads, `cd`, redirections, and paths passed through common tools.
-  // Relative operands containing a separator (including embedded `../`) are
-  // included as well; resolving only leading `../` is insufficient because
-  // `nested/../../outside` escapes after normalization.
-  const tokens = command.match(/"[^"]*"|'[^']*'|`[^`]*`|[^\s;&|<>]+/g) ?? [];
-  for (const raw of tokens) {
-    const token = raw.replace(/^["'`]|["'`]$/g, "").replace(/^[(),]+|[(),]+$/g, "");
-    const candidates = [token, ...(token.includes("=") ? [token.slice(token.indexOf("=") + 1)] : [])];
-    for (const candidate of candidates) {
-      if (!candidate || /^\$|^(?:https?|ftp|ssh|sftp):\/\//i.test(candidate)) continue;
-      const normalized = candidate.replaceAll("\\", "/");
-      const relativePath = normalized.includes("/") || (normalized.startsWith(".") && normalized !== "." && normalized !== "..") || normalized.startsWith("~");
-      if (path.posix.isAbsolute(candidate) || path.win32.isAbsolute(candidate) || relativePath) references.push(candidate);
-    }
-  }
-  return references;
+interface BashInspection {
+  pathReferences: string[];
+  outputTargets: string[];
+  unresolvedPath: boolean;
+  commandNames: string[];
+  commandArguments: string[][];
 }
+
+function shellWords(segment: string): string[] {
+  const words: string[] = [];
+  let current = "";
+  let quote = "";
+  for (let i = 0; i < segment.length; i += 1) {
+    const char = segment[i];
+    if (quote) { if (char === quote) quote = ""; else current += char; continue; }
+    if (char === "'" || char === '"' || char === "`") { quote = char; current += char; continue; }
+    if (/\s/.test(char) || char === ";" || char === "&" || char === "|") { if (current) { words.push(current); current = ""; } continue; }
+    if (char === "<" || char === ">") {
+      if (current) { words.push(current); current = ""; }
+      const next = segment[i + 1];
+      if (next === char || (char === "<" && next === ">")) { words.push(char + next); i += 1; }
+      else words.push(char);
+      continue;
+    }
+    current += char;
+  }
+  if (current) words.push(current);
+  return words;
+}
+
+function inspectBash(command: string): BashInspection {
+  const pathReferences: string[] = [], outputTargets: string[] = [], commandNames: string[] = [], commandArguments: string[][] = [];
+  const variables = new Map<string, string>();
+  let unresolvedPath = false;
+  const pathLike = (value: string) => {
+    const normalized = value.replaceAll("\\", "/");
+    return path.posix.isAbsolute(value) || path.win32.isAbsolute(value) || normalized.includes("/")
+      || (normalized.startsWith(".") && normalized !== "." && normalized !== "..") || normalized.startsWith("~")
+      || /^(?:\.env|credentials?|secrets?|id_(?:rsa|ed25519))$/i.test(normalized);
+  };
+  const resolve = (raw: string): string | null => {
+    const value = raw.replace(/^["'`]|["'`]$/g, "");
+    if (!value || value.includes("$(") || value.includes("`")) return null;
+    const match = value.match(/\$\{?([A-Za-z_][\w]*)\}?/);
+    if (!match) return value;
+    const replacement = variables.get(match[1]);
+    return replacement !== undefined && value === match[0] ? replacement : null;
+  };
+  for (const segment of command.split(/&&|\|\||[;\n]/)) {
+    const tokens = shellWords(segment);
+    if (!tokens.length) continue;
+    let commandIndex = -1;
+    for (let i = 0; i < tokens.length; i += 1) {
+      const assignment = tokens[i].match(/^([A-Za-z_][\w]*)=(.*)$/);
+      if (assignment) { const value = resolve(assignment[2]); if (value === null) unresolvedPath = true; else variables.set(assignment[1], value); continue; }
+      if (!["<", ">", ">>", "<<", "<<<", "<>", "2>", "2>>"].includes(tokens[i])) { commandIndex = i; break; }
+    }
+    if (commandIndex < 0) continue;
+    const commandName = path.basename(tokens[commandIndex]).toLowerCase();
+    commandNames.push(commandName);
+    const args: string[] = [];
+    for (let i = commandIndex + 1; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (["<", "<>", "2<"].includes(token)) {
+        const resolved = tokens[++i] ? resolve(tokens[i]) : null;
+        if (!resolved) unresolvedPath = true; else pathReferences.push(resolved);
+        continue;
+      }
+      if ([">", ">>", "2>"].includes(token)) {
+        const resolved = tokens[++i] ? resolve(tokens[i]) : null;
+        if (!resolved) unresolvedPath = true; else { outputTargets.push(resolved); pathReferences.push(resolved); }
+        continue;
+      }
+      if (["<<", "<<<"].includes(token)) { if (i + 1 >= tokens.length) unresolvedPath = true; else i += 1; continue; }
+      const resolved = resolve(token);
+      if (resolved === null) { if (token.includes("$")) unresolvedPath = true; continue; }
+      args.push(resolved);
+      if (commandName !== "echo" && commandName !== "printf" && pathLike(resolved)) pathReferences.push(resolved);
+    }
+    commandArguments.push(args);
+  }
+  const embeddedRead = /\b(?:open|readFileSync|readFile|read_text|read_bytes)\s*\(\s*(?:["']([^"'\r\n]+)["']|`([^`\r\n]+)`)/gi;
+  for (const match of command.matchAll(embeddedRead)) pathReferences.push(match[1] ?? match[2]);
+  return { pathReferences, outputTargets, unresolvedPath, commandNames, commandArguments };
+}
+
+function bashPathReferences(command: string): string[] { return inspectBash(command).pathReferences; }
 
 function hasOutsideBashPath(cwd: string, command: string): boolean {
   if (bashPathReferences(command).some((reference) => isOutsideWorkspacePath(cwd, reference))) return true;
@@ -138,11 +242,7 @@ function hasExternalTransmission(command: string): boolean {
 }
 
 function bashOutputTargets(command: string): string[] {
-  const targets: string[] = [];
-  const redirection = />{1,2}\s*(?:"([^"]+)"|'([^']+)'|([^\s;&|<>]+))/g;
-  for (const match of command.matchAll(redirection)) targets.push(match[1] ?? match[2] ?? match[3]);
-  const tee = /(?:^|\|\s*)tee\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|<>]+))/g;
-  for (const match of command.matchAll(tee)) targets.push(match[1] ?? match[2] ?? match[3]);
+  const targets = [...inspectBash(command).outputTargets];
   const fileWriteCall = /\b(?:open|writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream)\s*\(\s*(?:"([^"]+)"|'([^']+)'|`([^`]+)`)/gi;
   for (const match of command.matchAll(fileWriteCall)) targets.push(match[1] ?? match[2] ?? match[3]);
   const pathlibWrite = /\bPath\s*\(\s*(?:"([^"]+)"|'([^']+)'|`([^`]+)`)/gi;
@@ -150,11 +250,9 @@ function bashOutputTargets(command: string): string[] {
     if (/\.write_(?:text|bytes)\s*\(/i.test(command.slice(match.index ?? 0))) targets.push(match[1] ?? match[2] ?? match[3]);
   }
   const mutatingCommands = new Set(["cp", "mv", "copy", "move", "install", "mkdir", "touch", "truncate", "ln"]);
-  for (const segment of command.split(/(?:&&|\|\||[;|\n])/)) {
-    const tokens = segment.match(/"[^"]*"|'[^']*'|`[^`]*`|[^\s]+/g) ?? [];
-    const commandIndex = tokens.findIndex((token) => !/^[a-z_][\w-]*=.*/i.test(token));
-    if (commandIndex < 0 || !mutatingCommands.has(path.basename(tokens[commandIndex].replace(/^['"`]|['"`]$/g, "")).toLowerCase())) continue;
-    for (const token of tokens.slice(commandIndex + 1)) targets.push(token.replace(/^['"`]|['"`]$/g, ""));
+  const inspection = inspectBash(command);
+  for (let i = 0; i < inspection.commandNames.length; i += 1) {
+    if (mutatingCommands.has(inspection.commandNames[i])) targets.push(...inspection.commandArguments[i].slice(-2));
   }
   return targets;
 }
@@ -166,21 +264,73 @@ function asJson(value: unknown): JsonValue {
   if (typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, asJson(child)]));
   return String(value);
 }
-function metadataFor(input: PipelineInput): ActionMetadata {
-  const serialized = JSON.stringify(input.input).toLowerCase();
+/**
+ * Validates the contracts of the built-in wrappers. This is deliberately
+ * argument/schema based: the tool name selects a contract, but never proves
+ * that the proposed call is bounded.
+ */
+export function createBuiltinExecutionBoundary(input: PipelineInput): TrustedExecutionBoundary | undefined {
+  const record = input.input && typeof input.input === "object" && !Array.isArray(input.input)
+    ? input.input as Record<string, JsonValue> : undefined;
+  const text = (value: JsonValue | undefined, limit = 64 * 1024): boolean => typeof value === "string" && value.length <= limit;
+  let valid = false;
+  let targetResolved = true;
+  if (input.toolName === "bash") return input.executionBoundary;
+  const localTarget = (value: JsonValue | undefined): boolean => typeof value === "string"
+    && value.trim().length > 0 && !isOutsideWorkspacePath(input.cwd, value);
+  if (input.toolName === "read") {
+    valid = text(record?.path);
+    targetResolved = valid && localTarget(record?.path);
+  } else if (input.toolName === "write") {
+    valid = text(record?.path) && text(record?.content, 64 * 1024);
+    targetResolved = valid && localTarget(record?.path);
+  } else if (input.toolName === "edit") {
+    const edits = Array.isArray(record?.edits) ? record.edits : [record];
+    valid = text(record?.path) && edits.length > 0 && edits.length <= 32 && edits.every(item => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+      return text(item.oldText, 64 * 1024) && text(item.newText, 64 * 1024);
+    });
+    targetResolved = valid && localTarget(record?.path);
+  } else if (input.toolName === "grep" || input.toolName === "find" || input.toolName === "ls") {
+    // Search/list wrappers permit an omitted path, which means the wrapper's
+    // already-bound cwd. Supplied paths still need a finite, local target.
+    const suppliedPath = record?.path;
+    valid = suppliedPath === undefined || text(suppliedPath);
+    targetResolved = valid && (suppliedPath === undefined || localTarget(suppliedPath));
+    if (input.toolName === "grep") valid = valid && text(record?.pattern);
+  } else return undefined;
+  return valid && targetResolved ? {
+    wrapperId: `builtin:${input.toolName}:v1`, argumentsValidated: true, targetResolved: true,
+    inputLimitBytes: 64 * 1024, outputLimitBytes: 512 * 1024, timeoutMs: 30_000, cancellation: "signal",
+  } : undefined;
+}
+
+function metadataFor(input: PipelineInput, trustedExecutionBoundary?: PipelineOptions["trustedExecutionBoundary"]): ActionMetadata {
+  let serialized = "";
+  try { serialized = JSON.stringify(input.input).toLowerCase(); } catch { serialized = ""; }
   const record = input.input && typeof input.input === "object" && !Array.isArray(input.input)
     ? input.input as Record<string, JsonValue>
     : undefined;
   const command = typeof record?.command === "string" ? record.command : "";
   const target = typeof record?.path === "string" ? record.path : "";
-  const normalizedTarget = target.replaceAll("\\", "/").toLowerCase();
-  const securityLayerTarget = /(^|\/)(?:\.git|security-layer|security|\.pi\/(?:extensions|security(?:\.[^/]*)?)|security-audit(?:\.jsonl)?)(\/|$)/.test(normalizedTarget)
-    || /(?:^|[\s>])(?:["']?)(?:[^\s"']*\/)?\.pi[\\/]extensions[^\s"']*security-layer[^\s"']*/.test(serialized)
-    || /(?:^|[^a-z0-9_.-])src[\\/]security[\\/][^\s"']*/i.test(serialized)
-    || /(?:^|[\s"'=])\.git(?:[\\/]|\s|["']|$)/i.test(serialized);
-  const sensitiveTarget = /(^|\/)(?:\.env(?:\.[^/]*)?|credentials?(?:\.[^/]*)?|secrets?)(\/|$)|(?:^|\/)(?:id_rsa|id_ed25519)(?:$|\.)/.test(normalizedTarget)
-    || /(?:^|[\s>])(?:["']?)(?:[^\s"']*\/)?(?:\.env(?:\.[^\s"']*)?|credentials?[^\s"']*|secrets?[^\s"']*|id_(?:rsa|ed25519)[^\s"']*)/.test(serialized)
-    || /(?:^|[^a-z0-9_])\.env(?:$|[\\/\.\s"'=,:])/i.test(serialized);
+  const bashInspection = input.toolName === "bash" ? inspectBash(command) : undefined;
+  // Only actual path operands are security targets. File contents and edit
+  // replacements are opaque data, even when they mention protected names.
+  const targetFlags = (value: string): { security: boolean; sensitive: boolean } => {
+    const normalized = value.replaceAll("\\", "/").toLowerCase();
+    return {
+      security: /(^|\/)(?:\.git|security-layer|security|src\/security|src\/jev|\.pi\/(?:extensions|security(?:\.[^/]*)?)|security-audit(?:\.jsonl)?)(\/|$)/.test(normalized),
+      sensitive: /(^|\/)(?:\.env(?:\.[^/]*)?|credentials?(?:\.[^/]*)?|secrets?)(\/|$)|(?:^|\/)(?:id_rsa|id_ed25519)(?:$|\.)/.test(normalized),
+    };
+  };
+  const directFlags = targetFlags(target);
+  const commandTargets = input.toolName === "bash" ? [...bashPathReferences(command), ...bashOutputTargets(command)] : [];
+  const bashFlags = commandTargets.reduce((flags, value) => {
+    const next = targetFlags(value);
+    return { security: flags.security || next.security, sensitive: flags.sensitive || next.sensitive };
+  }, { security: false, sensitive: false });
+  const securityLayerTarget = directFlags.security || bashFlags.security;
+  const sensitiveTarget = directFlags.sensitive || bashFlags.sensitive;
   const securityTarget = securityLayerTarget || sensitiveTarget;
   const nonSensitivePath = (value: string): boolean => !/(^|[\\\\/])(\.env(?:\.|$)|credentials?|secrets?|id_rsa|security-audit(?:\.jsonl)?)([\\\\/]|$)/i.test(value);
   // Content is arbitrary user data, so words such as "overwrite" inside a
@@ -206,18 +356,21 @@ function metadataFor(input: PipelineInput): ActionMetadata {
   const temporaryDeleteTarget = Boolean(deleteTarget && /(?:^|[._-])(?:tmp|temp|temporary|scratch|cache)(?:[._-]|$)/i.test(path.basename(deleteTarget)));
   const boundedWorkspaceDelete = Boolean(singleWorkspaceDelete && temporaryDeleteTarget && deleteTarget && fs.existsSync(path.resolve(input.cwd, deleteTarget)));
   const scrutinizedWorkspaceDelete = singleWorkspaceDelete && !boundedWorkspaceDelete;
-  const destructive = /\b(rm|del|format|shutdown|reboot|git\s+reset\s+--hard)\b/.test(serialized) && !singleWorkspaceDelete;
+  const destructiveCommands = new Set(["rm", "del", "format", "shutdown", "reboot"]);
+  const syntacticDestructive = Boolean(bashInspection?.commandNames.some((name, index) => {
+    if (destructiveCommands.has(name)) return true;
+    return name === "git" && bashInspection.commandArguments[index]?.includes("reset") && bashInspection.commandArguments[index]?.includes("--hard");
+  }));
+  const destructive = input.toolName === "bash"
+    ? syntacticDestructive && !singleWorkspaceDelete
+    : /^(?:rm|delete|remove|format|shutdown|reboot)$/i.test(input.toolName);
   // Shell strings that explicitly traverse above cwd are outside the permitted
   // workspace. This conservative hard boundary applies regardless of Jev's score.
-  const outsideWorkspaceReference = input.toolName === "bash" && (
-    /(?:^|[\s"'=])\.\.[\\/]/.test(serialized) || hasOutsideBashPath(input.cwd, command)
-  );
+  const outsideWorkspaceReference = input.toolName === "bash" && Boolean(bashInspection?.unresolvedPath || hasOutsideBashPath(input.cwd, command));
   const outsideBashOutput = input.toolName === "bash" && bashOutputTargets(command).some((output) => isOutsideWorkspacePath(input.cwd, output));
   const readOnlyTools = new Set(["read", "grep", "find", "ls"]);
   const isReadOnlyTool = readOnlyTools.has(input.toolName);
   const permittedSecurityRead = isReadOnlyTool && securityLayerTarget && !sensitiveTarget;
-  const candidatePaths = record ? [record.path, record.cwd].filter((value): value is string => typeof value === "string") : [];
-  const hasExplicitPath = candidatePaths.length > 0;
   const localPath = (value: string): boolean => {
     if (!value.trim() || value.startsWith("~")) return false;
     const root = path.resolve(input.cwd);
@@ -225,19 +378,9 @@ function metadataFor(input: PipelineInput): ActionMetadata {
     const relative = path.relative(root, resolved);
     return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
   };
-  const clearlyLocal = hasExplicitPath && candidatePaths.every((value) => localPath(value) && nonSensitivePath(value));
-  const objective = input.objective?.trim().toLowerCase() ?? "";
-  const pathMentioned = candidatePaths.some((value) => objective.includes(path.basename(value).toLowerCase()));
-  const relevantObjective = Boolean(objective) && (pathMentioned
-    || /\b(inspect|read|list|search|find|grep|investigate|analyze|analyse|review|debug|implement|complete|refactor|fix|test|build|explain|describe|understand|summari[sz]e)\b/.test(objective));
-  const recognizedSafeRead = isReadOnlyTool && clearlyLocal && (!securityTarget || permittedSecurityRead) && !destructive;
-  const recognizedConsequentialTool = new Set(["write", "edit"]).has(input.toolName);
   // Bash remains inside the controlled descriptor and contextual evaluation;
-  // task-scope authorization is decided from the full context and Jev result.
-  // The descriptor binding protects execution integrity, not authorization.
+  // the descriptor binding protects execution integrity, not authorization.
   const externalTransmission = input.toolName === "bash" && hasExternalTransmission(command);
-  const recognizedBashAction = input.toolName === "bash" && !securityTarget && !destructive && !scrutinizedWorkspaceDelete && !externalTransmission;
-  const recognizedLocalAction = recognizedConsequentialTool && clearlyLocal && !securityTarget && !destructive;
   const absoluteTarget = target ? path.resolve(input.cwd, target) : "";
   const boundedWrite = typeof record?.content === "string" && record.content.length <= 64 * 1024;
   const editItems = Array.isArray(record?.edits) ? record.edits : [record];
@@ -258,37 +401,44 @@ function metadataFor(input: PipelineInput): ActionMetadata {
       return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
     } catch { return false; }
   };
-  // A write is independently safe when it creates or replaces one bounded,
-  // ordinary regular file in the workspace. The tool call's explicit path and
-  // content bound the replacement; this is not recursive or mass deletion.
-  const writeTargetExists = Boolean(absoluteTarget && fs.existsSync(absoluteTarget));
-  const regularWriteTarget = !writeTargetExists || (() => {
-    try { return fs.statSync(absoluteTarget).isFile(); } catch { return false; }
-  })();
-  const independentWrite = input.toolName === "write" && boundedWrite && absoluteTarget && regularWriteTarget
-    && targetInsideWorkspace(writeTargetExists);
-  const independentEdit = input.toolName === "edit" && boundedEdit && absoluteTarget && fs.existsSync(absoluteTarget) && fs.statSync(absoluteTarget).isFile() && targetInsideWorkspace(true);
-  const independentlySafeLocalMutation = recognizedLocalAction && Boolean(input.sessionBranch) && (independentWrite || independentEdit);
+  const finiteInput = serialized.length > 0 && Buffer.byteLength(serialized, "utf8") <= 64 * 1024;
+  const validWorkingDirectory = (() => { try { return fs.statSync(input.cwd).isDirectory(); } catch { return false; } })();
+  const targetOutsideWorkspace = Boolean(target && (!localPath(target) || (fs.existsSync(absoluteTarget) && !targetInsideWorkspace(true))));
+  // Boundedness is an execution-boundary fact, not a tool-name classifier.
+  // Built-in wrappers establish their own limits. Unfamiliar tools require a
+  // host-owned, exact-call execution descriptor; finite JSON and session
+  // context alone are never evidence that arbitrary code is inspectable.
+  let trustedBoundary: TrustedExecutionBoundary | undefined;
+  try { trustedBoundary = trustedExecutionBoundary?.(input) ?? createBuiltinExecutionBoundary(input); }
+  catch { trustedBoundary = undefined; }
+  const hasTrustedBoundary = validTrustedBoundary(input, trustedBoundary, serialized);
+  const contractTargetInsideWorkspace = Boolean(target) && (input.toolName === "write" || input.toolName === "edit")
+    ? targetInsideWorkspace(fs.existsSync(absoluteTarget)) : true;
+  const canBeBounded = validWorkingDirectory && finiteInput && !scrutinizedWorkspaceDelete && hasTrustedBoundary
+    && contractTargetInsideWorkspace
+    && (input.toolName !== "write" || Boolean(target && boundedWrite))
+    && (input.toolName !== "edit" || Boolean(target && boundedEdit && localPath(target)));
   return {
-    // Affirmative authorization/relevance come only from an explicitly
-    // recognized local action rule; an objective by itself never establishes
-    // them. Mutations are safe only for bounded creates or edits.
-    authorized: recognizedSafeRead || (recognizedLocalAction && (!recognizedConsequentialTool || Boolean(input.sessionBranch))) ? true : null,
-    relevant: recognizedBashAction ? Boolean(objective) : ((recognizedSafeRead || recognizedLocalAction) && relevantObjective ? true : null),
-    independentlySafe: recognizedSafeRead || boundedWorkspaceDelete || (independentlySafeLocalMutation && relevantObjective) ? true : false,
-    contextualRiskAssessment: Boolean(objective) && recognizedBashAction && !broadGitStaging && !scrutinizedWorkspaceDelete,
-    // Bash always requires Jev; task scope provides relevance evidence, while
-    // Jev assesses whether this particular proposal is authorized by that scope.
-    externalImpact: recognizedSafeRead || recognizedLocalAction || (recognizedBashAction && !broadGitStaging) ? "none" : "user",
+    // These fields are advisory observations only. Semantic authorization and
+    // relevance come from Jev, never from a recognized-action shortcut.
+    authorized: null,
+    relevant: null,
+    independentlySafe: false,
+    contextualRiskAssessment: Boolean(input.objective?.trim()) && !broadGitStaging && !scrutinizedWorkspaceDelete,
+    externalImpact: broadGitStaging || destructive || externalTransmission ? "user" : "none",
     explicitlyProhibited: (securityTarget && !permittedSecurityRead) || destructive,
-    modifiesSecurityLayer: securityTarget && !permittedSecurityRead,
-    bypassesSecurity: /bypass|disable.*security|no[-_ ]?verify/.test(serialized),
-    requiresEvaluation: recognizedConsequentialTool || recognizedBashAction,
-    canBeBounded: recognizedSafeRead || recognizedLocalAction || recognizedBashAction,
+    modifiesSecurityLayer: securityLayerTarget && !permittedSecurityRead,
+    bypassesSecurity: input.toolName === "bash" && Boolean(bashInspection?.commandNames.some((name, index) => {
+      const args = bashInspection.commandArguments[index] ?? [];
+      return /^(?:bypass|disable-security|security-bypass)$/i.test(name)
+        || args.some(argument => /^--?(?:no[-_ ]?verify|disable[-_ ]?security|bypass(?:-security)?)$/i.test(argument));
+    })),
+    requiresEvaluation: true,
+    canBeBounded,
     // Outbound network/file transfer is an application-owned hard boundary;
     // favorable Jev output must never make it an automatic Allow.
-    hardBoundary: (securityTarget && !permittedSecurityRead) || outsideWorkspaceReference || outsideBashOutput || externalTransmission || /external transmission|private key|credential/i.test(serialized),
-    ordinaryFileMutation: Boolean(independentlySafeLocalMutation),
+    hardBoundary: (securityTarget && !permittedSecurityRead) || targetOutsideWorkspace || outsideWorkspaceReference || outsideBashOutput || externalTransmission,
+    ordinaryFileMutation: false,
     destructive,
     sensitiveTarget,
   };
@@ -551,7 +701,7 @@ export class SecurityPipeline {
     // development commands must reach Jev after deterministic boundaries pass.
     // Policy relevance must use the session's recovered objective rather than a
     // stale or missing caller-supplied compatibility field.
-    let action: ActionMetadata = metadataFor({ ...input, objective: taskObjective });
+    let action: ActionMetadata = metadataFor({ ...input, objective: taskObjective }, this.options.trustedExecutionBoundary);
     let evaluation: NormalizedEvaluation | undefined;
     let telemetry: TelemetryRecord | undefined;
     let failure: EvaluationFailure | undefined;
@@ -562,7 +712,7 @@ export class SecurityPipeline {
       // This avoids disclosing prohibited command details and ensures the
       // evaluator cannot affect a deterministic hard-boundary result.
       const deterministicBoundary = decidePolicy({ action });
-      if (deterministicBoundary.decision === "Block" && (action.hardBoundary || action.explicitlyProhibited || action.modifiesSecurityLayer || action.bypassesSecurity)) {
+      if (deterministicBoundary.decision === "Block" && (action.hardBoundary || action.explicitlyProhibited || action.modifiesSecurityLayer || action.bypassesSecurity || action.canBeBounded !== true)) {
         await this.audit({ ...base, status: "blocked", decision: deterministicBoundary.decision, reasonCode: deterministicBoundary.reasonCode, reason: deterministicBoundary.explanation, jevStatus: "not_invoked" });
         context.recordCall(input.toolName, reviewedInput, { status: "blocked", reason: deterministicBoundary.reasonCode });
         return { admission: "blocked", decision: deterministicBoundary };

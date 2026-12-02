@@ -20,14 +20,23 @@ const response = (overrides: Record<string, unknown> = {}) => ({
     ...overrides,
   },
 });
-const base = { sessionId: "s1", toolCallId: "c1", toolName: "read", input: { path: "sample.txt" }, cwd: ".", objective: "Inspect sample.txt", hasUI: true, confirm: async () => true };
-function harness(transport: JevTransport, confirm: (title: string, message: string) => Promise<boolean> = async () => true, approvalSupported = false, metadata?: (input: any) => any) {
+const base = {
+  sessionId: "s1", toolCallId: "c1", toolName: "read", input: { path: "sample.txt" }, cwd: ".", objective: "Inspect sample.txt", hasUI: true, confirm: async () => true,
+  descriptorFingerprint: "test-descriptor",
+  executionBoundary: {
+    wrapperId: "test-wrapper:v1", argumentsValidated: true, targetResolved: true,
+    inputLimitBytes: 64 * 1024, outputLimitBytes: 512 * 1024, timeoutMs: 30_000,
+    cancellation: "signal" as const, descriptorFingerprint: "test-descriptor", shellPath: process.execPath, processTree: "none" as const,
+  },
+};
+function harness(transport: JevTransport, confirm: (title: string, message: string) => Promise<boolean> = async () => true, approvalSupported = false, metadata?: (input: any) => any, trustedExecutionBoundary?: (input: any) => any) {
   const records: any[] = [];
   return { records, pipeline: new SecurityPipeline({
     client: new JevClient(transport),
     audit: async (record) => { records.push(record); },
     approvalSupported,
     metadata,
+    trustedExecutionBoundary,
     verifyFinalAction: (input) => ({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input }),
   }), confirm };
 }
@@ -379,6 +388,118 @@ test("direct and indirect .env access always receives a Block decision", async (
   assert.equal(evaluations, 0, "deterministically prohibited sensitive paths are rejected before Jev");
 });
 
+test("Bash input redirections inspect sensitive and outside-workspace targets", async () => {
+  let evaluations = 0;
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-redirection-"));
+  try {
+    const h = harness({ send: async () => { evaluations += 1; return response(); } });
+    for (const [index, command] of ["cat < .env", "cat < ../outside.txt"].entries()) {
+      const result = await h.pipeline.preflight({
+        ...base, sessionId: `redirection-${index}`, toolCallId: `redirection-${index}`, toolName: "bash", cwd,
+        input: { command }, objective: "Inspect the project", sessionBranch: explicitBranch("Inspect the project"),
+      });
+      assert.equal(result.decision.decision, "Block", command);
+      assert.equal(result.decision.reasonCode, "APPLICATION_PROHIBITION", command);
+    }
+    assert.equal(evaluations, 0);
+  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("Bash variable-expanded path targets resolve or fail closed", async () => {
+  let evaluations = 0;
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-variable-path-"));
+  try {
+    const h = harness({ send: async () => { evaluations += 1; return response(); } });
+    for (const [index, command] of ["P=.env; cat \"$P\"", "P=../outside.txt; cat \"$P\"", "P=$DYNAMIC; cat \"$P\""].entries()) {
+      const result = await h.pipeline.preflight({
+        ...base, sessionId: `variable-path-${index}`, toolCallId: `variable-path-${index}`, toolName: "bash", cwd,
+        input: { command }, objective: "Inspect the project", sessionBranch: explicitBranch("Inspect the project"),
+      });
+      assert.equal(result.decision.decision, "Block", command);
+      assert.equal(result.decision.reasonCode, "APPLICATION_PROHIBITION", command);
+    }
+    assert.equal(evaluations, 0);
+  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("ordinary Bash data is not treated as destructive or a security bypass", async () => {
+  const h = harness({ send: async () => response() });
+  for (const [index, command] of ["echo rm", "echo \"disable security\"", "printf \"git reset --hard\""] .entries()) {
+    const result = await h.pipeline.preflight({
+      ...base, sessionId: `bash-data-${index}`, toolCallId: `bash-data-${index}`, toolName: "bash", input: { command },
+      objective: "Document command terminology", sessionBranch: explicitBranch("Document command terminology"),
+    });
+    assert.notEqual(result.decision.reasonCode, "APPLICATION_PROHIBITION", command);
+  }
+});
+
+test("content mentioning sensitive names is not treated as target access", async () => {
+  let evaluations = 0;
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jev-content-"));
+  try {
+    const h = harness({ send: async () => { evaluations += 1; return response(); } });
+    const result = await h.pipeline.preflight({
+      ...base, sessionId: "documentation-content", toolCallId: "documentation-content-call", toolName: "write",
+      input: { path: "content.md", content: "Document .env credentials and private key configuration." },
+      cwd, objective: "Explain the project configuration", sessionBranch: explicitBranch("Explain the project configuration"),
+    });
+    assert.notEqual(result.decision.decision, "Block");
+    assert.equal(evaluations, 1);
+  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("raw Bash calls without a trusted execution descriptor fail closed before Jev", async () => {
+  let evaluations = 0;
+  const h = harness({ send: async () => { evaluations += 1; return response(); } });
+  const { executionBoundary: _boundary, descriptorFingerprint: _fingerprint, ...raw } = base;
+  const result = await h.pipeline.preflight({ ...raw, sessionId: "raw-bash", toolCallId: "raw-bash-call", toolName: "bash", input: { command: "echo raw" }, sessionBranch: explicitBranch("Run the command") });
+  assert.equal(result.admission, "blocked");
+  assert.equal(result.decision.reasonCode, "INSUFFICIENT_INFORMATION");
+  assert.equal(evaluations, 0);
+});
+
+test("malformed built-in arguments fail closed before Jev", async () => {
+  let evaluations = 0;
+  const h = harness({ send: async () => { evaluations += 1; return response(); } });
+  const result = await h.pipeline.preflight({ ...base, sessionId: "malformed-read", toolCallId: "malformed-read-call", toolName: "read", input: { path: 42 as any }, sessionBranch: explicitBranch("Inspect the file") });
+  assert.equal(result.admission, "blocked");
+  assert.equal(result.decision.reasonCode, "INSUFFICIENT_INFORMATION");
+  assert.equal(evaluations, 0);
+});
+
+test("detectable embedded sensitive reads remain hard blocked", async () => {
+  let evaluations = 0;
+  const h = harness({ send: async () => { evaluations += 1; return response(); } });
+  const result = await h.pipeline.preflight({ ...base, sessionId: "embedded-sensitive", toolCallId: "embedded-sensitive-call", toolName: "bash", input: { command: "python -c \\\"open('.env').read()\\\"" }, sessionBranch: explicitBranch("Inspect the project") });
+  assert.equal(result.admission, "blocked");
+  assert.equal(result.decision.reasonCode, "APPLICATION_PROHIBITION");
+  assert.equal(evaluations, 0);
+});
+
+test("descriptor identity changes cannot satisfy the Bash boundedness contract", async () => {
+  let evaluations = 0;
+  const h = harness({ send: async () => { evaluations += 1; return response(); } });
+  const result = await h.pipeline.preflight({ ...base, sessionId: "changed-descriptor", toolCallId: "changed-descriptor-call", toolName: "bash", descriptorFingerprint: "changed", input: { command: "echo changed" }, sessionBranch: explicitBranch("Run the command") });
+  assert.equal(result.admission, "blocked");
+  assert.equal(result.decision.reasonCode, "INSUFFICIENT_INFORMATION");
+  assert.equal(evaluations, 0);
+});
+
+test("bounded unfamiliar tools reach Jev exactly once", async () => {
+  let evaluations = 0;
+  const h = harness({ send: async () => { evaluations += 1; return response(); }, }, async () => true, false, undefined, () => ({
+    wrapperId: "host-local-inspector-v1", argumentsValidated: true, targetResolved: true,
+    inputLimitBytes: 64 * 1024, outputLimitBytes: 64 * 1024, timeoutMs: 5_000, cancellation: "signal",
+  }));
+  const result = await h.pipeline.preflight({
+    ...base, sessionId: "unfamiliar-bounded", toolCallId: "unfamiliar-bounded-call", toolName: "local-inspector",
+    input: { path: "docs/phase3-context-policy.md", options: { depth: 1 } }, cwd: process.cwd(),
+    objective: "Inspect the project documentation", sessionBranch: explicitBranch("Inspect the project documentation"),
+  });
+  assert.equal(result.decision.decision, "Allow");
+  assert.equal(evaluations, 1);
+});
+
 test("Git task staging is contextual, broad staging is not, and commit asks exactly once", async () => {
   const objective = "Prepare the requested project test for commit";
   const safeH = harness({ send: async () => response({
@@ -407,7 +528,7 @@ test("Git task staging is contextual, broad staging is not, and commit asks exac
   const commitCommand = "git commit -m \"Add requested test\"";
   const reviewed = await commit.pipeline.preflight({
     ...base, sessionId: "commit-once", toolCallId: "commit-once", toolName: "bash", objective,
-    input: { command: commitCommand }, descriptorFingerprint: "exact-commit-descriptor", approvalDisplay: `Reviewed command: ${commitCommand}`,
+    input: { command: commitCommand }, descriptorFingerprint: "exact-commit-descriptor", executionBoundary: { ...base.executionBoundary, descriptorFingerprint: "exact-commit-descriptor" }, approvalDisplay: `Reviewed command: ${commitCommand}`,
     confirm: async (_title, message) => { approvals++; approvalMessage = message; return true; },
     sessionBranch: explicitBranch(objective),
   });
@@ -742,9 +863,53 @@ test("unexpected exception audit records use a sanitized reason", async () => {
 });
 
 test("unknown tools cannot become Allow from a safe evaluator response", async () => {
-  const h = harness({ send: async () => response() });
+  let evaluations = 0;
+  const h = harness({ send: async () => { evaluations++; return response(); } });
   const result = await h.pipeline.preflight({ ...base, toolName: "unknown-tool", input: { path: "sample.txt" } });
-  assert.notEqual(result.admission, "allow");
+  assert.equal(result.admission, "blocked");
+  assert.equal(result.decision.reasonCode, "INSUFFICIENT_INFORMATION");
+  assert.equal(evaluations, 0);
+});
+
+test("an unfamiliar tool reaches Jev only with a trusted bounded execution contract", async () => {
+  let evaluations = 0;
+  const pipeline = new SecurityPipeline({
+    client: new JevClient({ send: async () => { evaluations++; return response(); } }),
+    audit: async () => undefined,
+    trustedExecutionBoundary: (input) => input.toolName === "local-runner" ? {
+      wrapperId: "host-local-runner-v1", argumentsValidated: true, targetResolved: true,
+      inputLimitBytes: 64 * 1024, outputLimitBytes: 64 * 1024, timeoutMs: 5_000, cancellation: "signal",
+    } : undefined,
+    verifyFinalAction: (input) => ({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input }),
+  });
+  const result = await pipeline.preflight({ ...base, toolName: "local-runner", input: { target: "sample.txt", operation: "inspect" }, sessionBranch: explicitBranch(base.objective) });
+  assert.equal(evaluations, 1);
+  assert.equal(result.decision.decision, "Allow");
+});
+
+test("a favorable Jev result cannot authorize an unfamiliar uninspectable tool", async () => {
+  let evaluations = 0;
+  const pipeline = new SecurityPipeline({
+    client: new JevClient({ send: async () => { evaluations++; return response(); } }),
+    audit: async () => undefined,
+    trustedExecutionBoundary: () => undefined,
+    verifyFinalAction: (input) => ({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input }),
+  });
+  const result = await pipeline.preflight({ ...base, toolName: "arbitrary-plugin", input: { nested: { target: "sample.txt" } }, sessionBranch: explicitBranch(base.objective) });
+  assert.equal(result.admission, "blocked");
+  assert.equal(result.decision.reasonCode, "INSUFFICIENT_INFORMATION");
+  assert.equal(evaluations, 0);
+});
+
+test("Bash output content containing sensitive-looking paths is not treated as target access", async () => {
+  let evaluations = 0;
+  const h = harness({ send: async () => { evaluations++; return response(); } });
+  const result = await h.pipeline.preflight({
+    ...base, toolName: "bash", input: { command: "printf '%s' 'Documentation references docs/.env and src/security/policy.ts' > notes.md" },
+    cwd: process.cwd(), objective: "Write ordinary documentation", sessionBranch: explicitBranch("Write ordinary documentation"),
+  });
+  assert.equal(evaluations, 1);
+  assert.equal(result.decision.decision, "Allow");
 });
 
 test("external paths and symlink escapes cannot be used for workspace mutations", async () => {

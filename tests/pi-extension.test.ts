@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import securityLayer, { controlledBashEnabled, createToolCallHandler, objectiveFromIncomingPrompt, SUPPORTED_TOOLS } from "../src/security/pi-extension.js";
+import { createSecurityWrappedTool } from "../src/security/tool-override.js";
 
 function fakePi() {
   const handlers = new Map<string, Function>();
@@ -85,8 +86,35 @@ test("bash is handled by the extension-owned replacement path", async () => {
   assert.equal(handled, undefined);
 });
 
-test("unsupported tool paths are explicitly blocked before execution", async () => {
-  const blocked = await createToolCallHandler()({ toolCallId: "call-mcp", toolName: "mcp", input: {} } as never);
+test("an unfamiliar tool is admitted by the host hook only after trusted wrapping", async () => {
+  const reviewed: any[] = [];
+  const wrapped = createSecurityWrappedTool({
+    name: "custom-local-runner", label: "runner", description: "fixture", parameters: {},
+    execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+  } as any, {
+    pipeline: {
+      preflight: async (input: any) => {
+        reviewed.push(input);
+        return { admission: "allow", actionFingerprint: "fixture", finalActionVerified: true, decision: { explanation: "safe", reasonCode: "SAFE" } };
+      },
+    } as any,
+    executionBoundary: {
+      wrapperId: "custom-local-runner:v1", argumentsValidated: true, targetResolved: true,
+      inputLimitBytes: 64 * 1024, outputLimitBytes: 512 * 1024, timeoutMs: 30_000, cancellation: "signal",
+    },
+  });
+  const admitted = await createToolCallHandler()({ toolCallId: "call-custom", toolName: "custom-local-runner", input: {} } as never);
+  assert.equal(admitted, undefined);
+  await wrapped.execute("call-custom", {}, undefined, undefined, {
+    cwd: ".", hasUI: false, ui: { confirm: async () => false },
+    sessionManager: { getSessionId: () => "session-custom", getBranch: () => [] },
+  } as any);
+  assert.equal(reviewed.length, 1);
+  assert.equal(reviewed[0].executionBoundary.wrapperId, "custom-local-runner:v1");
+});
+
+test("unwrapped unfamiliar tools fail closed before execution", async () => {
+  const blocked = await createToolCallHandler()({ toolCallId: "call-mcp", toolName: "mcp-unwrapped", input: {} } as never);
   assert.equal(blocked?.block, true);
-  assert.match(blocked?.reason ?? "", /does not support/);
+  assert.match(blocked?.reason ?? "", /trusted execution boundary/);
 });
