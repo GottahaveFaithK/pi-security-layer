@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import securityLayer, { controlledBashEnabled, createToolCallHandler, SUPPORTED_TOOLS } from "../src/security/pi-extension.js";
+import securityLayer, { controlledBashEnabled, createToolCallHandler, objectiveFromIncomingPrompt, SUPPORTED_TOOLS } from "../src/security/pi-extension.js";
 
 function fakePi() {
   const handlers = new Map<string, Function>();
@@ -55,6 +55,11 @@ test("extension selects the controlled Bash implementation by default and honors
     if (previous === undefined) delete process.env.PI_SECURITY_DISABLE_CONTROLLED_BASH;
     else process.env.PI_SECURITY_DISABLE_CONTROLLED_BASH = previous;
   }
+});
+
+test("incoming Pi prompt establishes objective before it appears in the session branch", () => {
+  assert.equal(objectiveFromIncomingPrompt([], "Investigate why tests are failing"), "Investigate why tests are failing");
+  assert.equal(objectiveFromIncomingPrompt([], "Hello"), null);
 });
 
 test("Pi lifecycle hooks start, transition, and invalidate process-local task state", () => {

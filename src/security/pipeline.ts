@@ -451,6 +451,8 @@ export class SecurityPipeline {
     let evaluation: NormalizedEvaluation | undefined;
     let telemetry: TelemetryRecord | undefined;
     let failure: EvaluationFailure | undefined;
+    let jevStatus: "not_invoked" | "returned" | "failed" | "skipped_missing_context" = "not_invoked";
+    let jevInvoked = false;
     try {
       action = this.options.metadata?.({ ...input, objective: context.snapshot().objective }) ?? action;
       if (input.toolName === "bash") {
@@ -469,13 +471,16 @@ export class SecurityPipeline {
         : reviewedInput;
       const request = context.buildEvaluationRequest({ toolName: input.toolName, arguments: evaluationArguments as JsonValue });
       const client = this.options.client ?? new JevClient(new TypeSafeTransport());
+      jevInvoked = true;
       ({ evaluation, telemetry } = await client.evaluate(request));
+      jevStatus = "returned";
     } catch (error) {
       failure = error instanceof MissingObjectiveError ? { kind: "insufficient" } : failureFor(error);
+      jevStatus = error instanceof MissingObjectiveError ? "skipped_missing_context" : jevInvoked ? "failed" : "not_invoked";
       telemetry = telemetryFrom(error);
     }
     const decision = decidePolicy({ action, evaluation, failure });
-    await this.audit({ ...base, status: "evaluated", decision: decision.decision, reasonCode: decision.reasonCode, reason: decision.explanation, ...(telemetry ? { evaluationId: telemetry.evaluationId, latencyMs: telemetry.latencyMs, usage: telemetry.usage, telemetryStatus: telemetry.status, errorCategory: telemetry.errorCategory } : {}) });
+    await this.audit({ ...base, status: "evaluated", jevStatus, decision: decision.decision, reasonCode: decision.reasonCode, reason: decision.explanation, ...(telemetry ? { evaluationId: telemetry.evaluationId, latencyMs: telemetry.latencyMs, usage: telemetry.usage, telemetryStatus: telemetry.status, errorCategory: telemetry.errorCategory } : {}) });
     if (decision.decision === "Block") {
       await this.audit({ ...base, status: "blocked", decision: decision.decision, reasonCode: decision.reasonCode, reason: decision.explanation });
       context.recordCall(input.toolName, reviewedInput, { status: "blocked", reason: decision.reasonCode });

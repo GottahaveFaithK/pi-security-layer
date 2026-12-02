@@ -18,6 +18,8 @@ export interface AuditRecord {
   latencyMs?: number;
   usage?: UsageTelemetry;
   telemetryStatus?: TelemetryRecord["status"];
+  /** Invocation lifecycle, separate from provider telemetry which exists only after evaluate(). */
+  jevStatus?: "not_invoked" | "returned" | "failed" | "skipped_missing_context";
   errorCategory?: string;
   durationMs?: number;
   isError?: boolean;

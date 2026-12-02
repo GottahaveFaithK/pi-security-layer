@@ -44,6 +44,47 @@ async function runFileAction(toolName: "write" | "edit", instruction: string, in
   });
 }
 
+test("evaluation reaches Jev and records returned telemetry lifecycle", async () => {
+  const requests: any[] = [];
+  const h = harness({ send: async (request) => { requests.push(request); return response(); } });
+  const result = await h.pipeline.preflight({ ...base, sessionId: "jev-success", sessionBranch: explicitBranch(base.objective) });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].state.objective, base.objective);
+  assert.equal(result.telemetry?.status, "success");
+  const audit = h.records.find((record) => record.status === "evaluated");
+  assert.equal(audit.jevStatus, "returned");
+  assert.equal(audit.telemetryStatus, "success");
+  assert.ok(audit.evaluationId);
+  assert.equal(typeof audit.latencyMs, "number");
+});
+
+test("missing objective skips Jev explicitly and remains fail-closed", async () => {
+  let calls = 0;
+  const h = harness({ send: async () => { calls++; return response(); } });
+  const result = await h.pipeline.preflight({ ...base, sessionId: "jev-no-objective", toolName: "bash", input: { command: "pwd" }, objective: null, sessionBranch: [] });
+  assert.equal(calls, 0);
+  assert.notEqual(result.decision.decision, "Allow");
+  assert.equal(result.decision.reasonCode, "INSUFFICIENT_INFORMATION");
+  const audit = h.records.find((record) => record.status === "evaluated");
+  assert.equal(audit.jevStatus, "skipped_missing_context");
+  assert.equal(audit.evaluationId, undefined);
+});
+
+test("Jev configuration, timeout, and unavailable errors are recorded as invoked failures", async () => {
+  for (const category of ["configuration", "timeout", "service"] as const) {
+    let calls = 0;
+    const h = harness({ send: async () => { calls++; throw new JevEvaluationError(category, "fixture failure"); } });
+    const result = await h.pipeline.preflight({ ...base, sessionId: `jev-${category}`, sessionBranch: explicitBranch(base.objective) });
+    assert.equal(calls, 1);
+    assert.equal(result.decision.decision, "Ask");
+    const audit = h.records.find((record) => record.status === "evaluated");
+    assert.equal(audit.jevStatus, "failed");
+    assert.equal(audit.errorCategory, category);
+    assert.equal(audit.telemetryStatus, "failure");
+    assert.ok(audit.evaluationId);
+  }
+});
+
 test("deterministic self-protection blocks before Jev and does not poison later safe calls", async () => {
   let evaluations = 0;
   const h = harness({ send: async () => { evaluations += 1; return response(); } }, async () => { throw new Error("approval must not be requested"); });

@@ -19,6 +19,13 @@ export function controlledBashEnabled(environment: NodeJS.ProcessEnv = process.e
   return environment.PI_SECURITY_DISABLE_CONTROLLED_BASH !== "1";
 }
 
+export function objectiveFromIncomingPrompt(branch: readonly unknown[], prompt: string): string | null {
+  return extractObjective([...branch, {
+    type: "message",
+    message: { role: "user", content: [{ type: "text", text: prompt }] },
+  }]);
+}
+
 export function createToolCallHandler() {
   return async (event: ToolCallEvent) => {
     if (SUPPORTED_TOOLS.has(event.toolName)) return undefined;
@@ -68,7 +75,9 @@ export default function securityLayer(pi: ExtensionAPI): void {
     const sessionId = ctx.sessionManager.getSessionId();
     const branch = ctx.sessionManager.getBranch();
     if (isTaskClarification(event.prompt, branch)) return;
-    const objective = extractObjective(branch);
+    // before_agent_start runs before Pi appends the incoming prompt to its
+    // branch. Include the event prompt when establishing this task's objective.
+    const objective = objectiveFromIncomingPrompt(branch, event.prompt);
     pipeline.transitionTask(sessionId, `task-${sessionId}-${++taskSequence}`, objective);
   });
   pi.on("session_shutdown", async (_event, ctx) => {
