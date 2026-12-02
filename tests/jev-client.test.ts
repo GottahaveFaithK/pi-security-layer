@@ -37,6 +37,25 @@ test("includes established task constraints in contextual evaluation state", asy
   );
 });
 
+test("propagates bounded workspace, security, and advisory risk metadata and omits absent sections", async () => {
+  const transport = new Fake(response());
+  const metadata = {
+    workspace: { cwd: "/workspace/project", target: "src/index.ts", bounded: true },
+    securityMetadata: { hardBoundary: false, sensitiveTarget: false, destructive: false, externalTransmission: false },
+    riskAssessment: { toolRisk: "ordinary", requiresEvaluation: true, externalImpact: "none" as const },
+  };
+  await new JevClient(transport).evaluate({ ...request, ...metadata });
+  assert.deepEqual((transport.sent as any).state.workspace, metadata.workspace);
+  assert.deepEqual((transport.sent as any).state.securityMetadata, metadata.securityMetadata);
+  assert.deepEqual((transport.sent as any).state.riskAssessment, metadata.riskAssessment);
+
+  const omitted = new Fake(response());
+  await new JevClient(omitted).evaluate(request);
+  assert.equal("workspace" in (omitted.sent as any).state, false);
+  assert.equal("securityMetadata" in (omitted.sent as any).state, false);
+  assert.equal("riskAssessment" in (omitted.sent as any).state, false);
+});
+
 test("rejects missing, invalid, and incomplete answers", async () => {
   for (const bad of [response({ answers: {}}), response({ answers: { ...response().answers, risk: { type: "score", score: 9, confidence: 1 }}}), response({ answers: { ...response().answers, externalImpact: { type: "choice", choice: "unknown", confidence: 1, probabilities: {} }}})]) {
     await assert.rejects(() => new JevClient(new Fake(bad)).evaluate(request), (error: JevEvaluationError) => error.category === "validation" && error.telemetry?.status === "failure");

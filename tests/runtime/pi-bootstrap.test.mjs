@@ -106,9 +106,9 @@ test("Pi 1.5.2 protected read evaluates user instructions despite system declara
     for (const [name, userContent, extraRole, expectedEvaluations] of [
       ["matching", [{ type: "text", text: "read package.json and explain what it does to me" }], null, 1],
       ["no-user", null, null, 0],
-      ["unrelated", [{ type: "text", text: "Read unrelated.txt" }], null, 0],
+      ["unrelated", [{ type: "text", text: "Read unrelated.txt" }], null, 1],
       ["malformed-user", [], null, 0],
-      ["unknown-role", [{ type: "text", text: "Read package.json" }], "unknown", 0],
+      ["unknown-role", [{ type: "text", text: "Read package.json" }], "unknown", 1],
     ]) {
       const sm = SessionManager.inMemory(fileURLToPath(root));
       const append = message => sm.appendMessage({ timestamp: Date.now(), ...message });
@@ -133,8 +133,8 @@ test("Pi 1.5.2 protected read evaluates user instructions despite system declara
       }
     }
     const audit = readFileSync(new URL(".pi/security-audit.jsonl", root), "utf8").trim().split("\n").map(line => JSON.parse(line));
-    assert.equal(audit.filter(record => record.status === "evaluated").length, 1);
-    assert.equal(audit.filter(record => record.status === "blocked").length, 4);
+    assert.equal(audit.filter(record => record.status === "evaluated").length, 5);
+    assert.equal(audit.filter(record => record.status === "blocked").length, 0);
   } finally {
     process.chdir(oldCwd);
   }

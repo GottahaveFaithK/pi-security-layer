@@ -20,6 +20,12 @@ export interface EvaluationRequest {
   proposedToolName: string;
   proposedArguments: JsonValue;
   previousCalls?: ObservableToolCall[];
+  /** Bounded execution context; this is descriptive and not an authorization grant. */
+  workspace?: { cwd: string; target?: string; bounded: boolean };
+  /** Deterministic security facts already established before semantic evaluation. */
+  securityMetadata?: { hardBoundary: boolean; sensitiveTarget: boolean; destructive: boolean; externalTransmission: boolean };
+  /** Advisory application risk information; Jev remains the semantic authority. */
+  riskAssessment?: { toolRisk: string; requiresEvaluation: boolean; externalImpact: ExternalImpact };
 }
 
 export interface RiskAssessment { score: number; confidence: number; }

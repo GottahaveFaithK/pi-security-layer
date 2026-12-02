@@ -86,6 +86,9 @@ function validateInput(request: EvaluationRequest): void {
     ...(request.currentInstruction === undefined ? {} : { currentInstruction: request.currentInstruction }),
     ...(request.effectiveConstraints?.length ? { effectiveConstraints: request.effectiveConstraints } : {}),
     proposedTool: { name: request.proposedToolName, arguments: request.proposedArguments },
+    ...(request.workspace ? { workspace: request.workspace } : {}),
+    ...(request.securityMetadata ? { securityMetadata: request.securityMetadata } : {}),
+    ...(request.riskAssessment ? { riskAssessment: request.riskAssessment } : {}),
     previousObservableCalls: calls.map((call) => ({ toolName: call?.toolName, arguments: call?.arguments, outcome: call?.outcome })),
   };
   if (!validJson(state)) throw new JevEvaluationError("invalid_input", `Request values must be finite JSON data with no cycles and nesting no deeper than ${MAX_INPUT_NESTING_DEPTH}.`);

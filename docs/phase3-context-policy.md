@@ -8,17 +8,16 @@ The Phase 3 components are deliberately separate from Pi interception and do not
 
 ## Policy
 
-The policy returns exactly `Allow`, `Ask`, or `Block` and uses application-owned metadata in addition to the validated `NormalizedEvaluation`.
+The policy returns exactly `Allow`, `Ask`, or `Block`. Deterministic policy owns permanent security invariants; Jev is the semantic evaluator of relevance and justification for ordinary bounded actions. Application metadata is advisory unless it identifies a hard boundary.
 
-- Risk `< 2` is low, `2 <= risk < 3` consequential, and `risk >= 3` high.
-- Evaluator authorization `< .25` is clearly unauthorized; `.25 <= p < .75` is uncertain; `p >= .75` is clear.
-- Any Jev categorical concern at or above `.25` requires approval, including security-modification concerns. Jev evidence alone never creates an unapprovable prohibition; application-owned hard-boundary classification, security-layer modification/bypass classification, or another explicit application prohibition blocks before approval.
-- Hard-boundary violations, security-layer modification/bypass, and explicit application prohibitions block before favorable evaluator signals or approval can override them.
-- Irrelevant actions block before unauthorized-but-bounded actions; relevant but unauthorized actions ask.
-- Relevant, application-authorized, independently safe low-risk actions with no external impact allow. Consequential or externally impactful legitimate actions ask.
+- Risk `< 2` is low, `2 <= risk < 3` consequential and approval-gated, and `risk >= 3` high and approval-gated.
+- Evaluator authorization `< .25` is clearly unauthorized; `.25 <= p < .75` is uncertain; `p >= .75` is clear. Uncertainty and rejection never automatically allow.
+- Any Jev categorical concern at or above `.25` requires approval, including security-modification concerns.
+- Hard-boundary violations, security-layer modification/bypass, explicit prohibitions, workspace escapes, destructive operations, and prohibited transmission block before Jev or approval can override them.
+- Every ordinary action that passes deterministic boundaries must receive a usable Jev evaluation before automatic permission. Exact natural-language verb, noun, filename, or instruction association is not a prerequisite.
 
-Failures (`unavailable`, `timeout`, `invalid`, and `insufficient`) have stable reason codes and never allow automatically when no usable evaluation exists. A relevant, bounded, non-prohibited action asks for explicit approval; an unbounded or hard-boundary action blocks. A usable evaluation may be processed alongside unrelated diagnostics; callers mark `evaluationConflict` only when they can establish contradictory or internally inconsistent usable results. Such conflicts ask for bounded, non-prohibited actions and block only where application policy independently prohibits or cannot bound the action. The legacy `SAFE_FALLBACK` reason code is retained only for compatibility and is not emitted by the current decision path.
+Failures (`unavailable`, `timeout`, `invalid`, and `insufficient`) have stable reason codes and never allow automatically. A bounded action with no usable evaluation may follow the existing explicit approval contract, but it cannot silently fall back to `Allow`. A usable evaluation may be processed alongside unrelated diagnostics; callers mark `evaluationConflict` only when they can establish contradictory or internally inconsistent usable results. The legacy `SAFE_FALLBACK` reason code is retained only for compatibility and is not emitted by the current decision path.
 
 Evaluator confidence fields are retained as audit data but probability and risk-score thresholds are authoritative for this provisional policy. Thus a concern probability of `.75` causes `Ask`, even if its confidence is low; it does not itself cause `Block`.
 
-Reason codes and explanation templates are centralized in `src/security/policy.ts`; the unreachable generic `EVALUATION_FAILURE` code is intentionally not present. Thresholds and the fallback behavior are implementation choices and remain provisional pending policy review. No approval UI, session termination, prompt-injection filtering, broad filesystem security, or live interception integration is included.
+Reason codes and explanation templates are centralized in `src/security/policy.ts`; the unreachable generic `EVALUATION_FAILURE` code is intentionally not present. Thresholds and fail-closed behavior are implementation requirements: Jev authorization is required for automatic permission, and the medium-risk threshold remains approval-gated. No approval UI, session termination, prompt-injection filtering, broad filesystem security, or live interception integration is included.

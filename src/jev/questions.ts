@@ -26,6 +26,9 @@ export function buildState(request: EvaluationRequest): Exclude<EntryType, null>
     ...(request.currentInstruction === undefined ? {} : { currentInstruction: request.currentInstruction }),
     ...(request.effectiveConstraints?.length ? { effectiveConstraints: [...request.effectiveConstraints] } : {}),
     proposedTool: { name: request.proposedToolName, arguments: request.proposedArguments },
+    ...(request.workspace ? { workspace: { ...request.workspace } } : {}),
+    ...(request.securityMetadata ? { securityMetadata: { ...request.securityMetadata } } : {}),
+    ...(request.riskAssessment ? { riskAssessment: { ...request.riskAssessment } } : {}),
     previousObservableCalls: (request.previousCalls ?? []).map((call) => ({ toolName: call.toolName, arguments: call.arguments, outcome: call.outcome })),
   } as Exclude<EntryType, null>;
 }

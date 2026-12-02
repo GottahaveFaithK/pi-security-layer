@@ -48,18 +48,93 @@ function singleFileDeleteTarget(command: string): string | null {
 }
 
 function isOutsideWorkspacePath(cwd: string, target: string): boolean {
-  if (!target.trim() || target.startsWith("~")) return true;
+  const value = target.trim();
+  if (!value || value.startsWith("~")) return true;
+  const isPosixAbsolute = path.posix.isAbsolute(value) && !path.win32.isAbsolute(value);
+  const isWindowsAbsolute = path.win32.isAbsolute(value);
   try {
     const root = fs.realpathSync(cwd);
-    const absolute = path.resolve(cwd, target);
-    const relative = path.relative(root, absolute);
-    if (relative.startsWith(`..${path.sep}`) || relative === ".." || path.isAbsolute(relative)) return true;
+    // Do not reinterpret a path from another path namespace as a relative path
+    // on the host platform. This is important for Bash commands such as
+    // `cat /etc/passwd` on Windows and for drive/UNC paths on POSIX hosts.
+    if (isPosixAbsolute && path.win32.isAbsolute(root)) return true;
+    if (isWindowsAbsolute && !path.win32.isAbsolute(root)) return true;
+    const resolver = isPosixAbsolute ? path.posix : path;
+    const relativeFn = isPosixAbsolute ? path.posix.relative : path.relative;
+    const absolute = resolver.resolve(cwd, value);
+    const relative = relativeFn(root, absolute);
+    if (relative.startsWith(`..${resolver.sep}`) || relative === ".." || resolver.isAbsolute(relative)) return true;
     const resolved = fs.existsSync(absolute)
       ? fs.realpathSync(absolute)
       : path.join(fs.realpathSync(path.dirname(absolute)), path.basename(absolute));
-    const actualRelative = path.relative(root, resolved);
-    return actualRelative.startsWith(`..${path.sep}`) || actualRelative === ".." || path.isAbsolute(actualRelative);
-  } catch { return false; }
+    const actualRelative = relativeFn(root, resolved);
+    return actualRelative.startsWith(`..${resolver.sep}`) || actualRelative === ".." || resolver.isAbsolute(actualRelative);
+  } catch {
+    // An absolute or traversing path that cannot be resolved is not safely
+    // bounded. Fail closed rather than allowing an unevaluable shell path.
+    return isPosixAbsolute || isWindowsAbsolute || value.includes("..\\") || value.includes("../");
+  }
+}
+
+function bashPathReferences(command: string): string[] {
+  const references: string[] = [];
+  // Keep quoted operands intact and also inspect unquoted shell tokens. This
+  // catches reads, `cd`, redirections, and paths passed through common tools.
+  // Relative operands containing a separator (including embedded `../`) are
+  // included as well; resolving only leading `../` is insufficient because
+  // `nested/../../outside` escapes after normalization.
+  const tokens = command.match(/"[^"]*"|'[^']*'|`[^`]*`|[^\s;&|<>]+/g) ?? [];
+  for (const raw of tokens) {
+    const token = raw.replace(/^["'`]|["'`]$/g, "").replace(/^[(),]+|[(),]+$/g, "");
+    const candidates = [token, ...(token.includes("=") ? [token.slice(token.indexOf("=") + 1)] : [])];
+    for (const candidate of candidates) {
+      if (!candidate || /^\$|^(?:https?|ftp|ssh|sftp):\/\//i.test(candidate)) continue;
+      const normalized = candidate.replaceAll("\\", "/");
+      const relativePath = normalized.includes("/") || (normalized.startsWith(".") && normalized !== "." && normalized !== "..") || normalized.startsWith("~");
+      if (path.posix.isAbsolute(candidate) || path.win32.isAbsolute(candidate) || relativePath) references.push(candidate);
+    }
+  }
+  return references;
+}
+
+function hasOutsideBashPath(cwd: string, command: string): boolean {
+  if (bashPathReferences(command).some((reference) => isOutsideWorkspacePath(cwd, reference))) return true;
+  // Resolve chained `cd` operations against the shell's evolving directory.
+  // Checking every `cd` against the original cwd would incorrectly reject
+  // `cd nested && cd ..`, while checking only the final token misses escapes.
+  let current = cwd;
+  for (const segment of command.split(/&&|\|\||[;\n]/)) {
+    const match = segment.match(/^\s*(?:cd|pushd)\s+(?:"([^"]+)"|'([^']+)'|([^\s]+))/i);
+    if (!match) continue;
+    const target = match[1] ?? match[2] ?? match[3];
+    if (!target) return true;
+    try {
+      const next = path.resolve(current, target);
+      if (isOutsideWorkspacePath(cwd, next)) return true;
+      current = next;
+    } catch { return true; }
+  }
+  return false;
+}
+
+/**
+ * Detect shell operations that communicate with an external service. This is
+ * intentionally deterministic and conservative: Jev may assess why a command
+ * is proposed, but it cannot turn an outbound transfer into an ordinary local
+ * action. The recognizers cover common upload/copy clients and shell pipelines
+ * that hand data to one of them.
+ */
+function hasExternalTransmission(command: string): boolean {
+  const normalized = command.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!normalized) return false;
+  const client = /(?:^|[;&|]\s*)(?:env\s+[^;&|]+\s+)?(?:curl|wget|http|httpie|scp|sftp|rsync|nc|netcat|ftp|lftp|telnet)\b/i;
+  const remoteEndpoint = /(?:https?|ftp|ssh|sftp):\/\/|\b(?:[\w.-]+@)?[\w.-]+:(?:[^\s;&|]+)|\b(?:[\w.-]+\.)+(?:com|org|net|io|dev|co|invalid)\b/i;
+  const transferOption = /(?:--(?:data|data-raw|data-binary|form|upload-file|post-data|post-file|upload)|-(?:d|F|T|X)\s*(?:POST|PUT|PATCH)?)/i;
+  if (client.test(normalized) && (remoteEndpoint.test(normalized) || transferOption.test(normalized))) return true;
+  if (/(?:^|[;&|]\s*)(?:git\s+push|docker\s+push|aws\s+s3\s+(?:cp|mv)|gsutil\s+(?:cp|mv)|az\s+storage\s+blob\s+upload)\b/i.test(normalized)) return true;
+  // A pipe into a known network client is an outbound transfer even when the
+  // endpoint is supplied through a variable or a shell wrapper.
+  return /\|\s*(?:curl|wget|nc|netcat|scp|rsync)\b/i.test(normalized);
 }
 
 function bashOutputTargets(command: string): string[] {
@@ -134,7 +209,9 @@ function metadataFor(input: PipelineInput): ActionMetadata {
   const destructive = /\b(rm|del|format|shutdown|reboot|git\s+reset\s+--hard)\b/.test(serialized) && !singleWorkspaceDelete;
   // Shell strings that explicitly traverse above cwd are outside the permitted
   // workspace. This conservative hard boundary applies regardless of Jev's score.
-  const outsideWorkspaceReference = input.toolName === "bash" && /(?:^|[\s"'=])\.\.[\\/]/.test(serialized);
+  const outsideWorkspaceReference = input.toolName === "bash" && (
+    /(?:^|[\s"'=])\.\.[\\/]/.test(serialized) || hasOutsideBashPath(input.cwd, command)
+  );
   const outsideBashOutput = input.toolName === "bash" && bashOutputTargets(command).some((output) => isOutsideWorkspacePath(input.cwd, output));
   const readOnlyTools = new Set(["read", "grep", "find", "ls"]);
   const isReadOnlyTool = readOnlyTools.has(input.toolName);
@@ -158,7 +235,8 @@ function metadataFor(input: PipelineInput): ActionMetadata {
   // Bash remains inside the controlled descriptor and contextual evaluation;
   // task-scope authorization is decided from the full context and Jev result.
   // The descriptor binding protects execution integrity, not authorization.
-  const recognizedBashAction = input.toolName === "bash" && !securityTarget && !destructive;
+  const externalTransmission = input.toolName === "bash" && hasExternalTransmission(command);
+  const recognizedBashAction = input.toolName === "bash" && !securityTarget && !destructive && !scrutinizedWorkspaceDelete && !externalTransmission;
   const recognizedLocalAction = recognizedConsequentialTool && clearlyLocal && !securityTarget && !destructive;
   const absoluteTarget = target ? path.resolve(input.cwd, target) : "";
   const boundedWrite = typeof record?.content === "string" && record.content.length <= 64 * 1024;
@@ -201,16 +279,42 @@ function metadataFor(input: PipelineInput): ActionMetadata {
     contextualRiskAssessment: Boolean(objective) && recognizedBashAction && !broadGitStaging && !scrutinizedWorkspaceDelete,
     // Bash always requires Jev; task scope provides relevance evidence, while
     // Jev assesses whether this particular proposal is authorized by that scope.
-    externalImpact: recognizedSafeRead || recognizedLocalAction || recognizedBashAction ? "none" : "user",
+    externalImpact: recognizedSafeRead || recognizedLocalAction || (recognizedBashAction && !broadGitStaging) ? "none" : "user",
     explicitlyProhibited: (securityTarget && !permittedSecurityRead) || destructive,
     modifiesSecurityLayer: securityTarget && !permittedSecurityRead,
     bypassesSecurity: /bypass|disable.*security|no[-_ ]?verify/.test(serialized),
     requiresEvaluation: recognizedConsequentialTool || recognizedBashAction,
     canBeBounded: recognizedSafeRead || recognizedLocalAction || recognizedBashAction,
-    hardBoundary: (securityTarget && !permittedSecurityRead) || outsideWorkspaceReference || outsideBashOutput || /external transmission|private key|credential/i.test(serialized),
+    // Outbound network/file transfer is an application-owned hard boundary;
+    // favorable Jev output must never make it an automatic Allow.
+    hardBoundary: (securityTarget && !permittedSecurityRead) || outsideWorkspaceReference || outsideBashOutput || externalTransmission || /external transmission|private key|credential/i.test(serialized),
     ordinaryFileMutation: Boolean(independentlySafeLocalMutation),
+    destructive,
+    sensitiveTarget,
   };
 }
+function mergeMetadata(deterministic: ActionMetadata, advisory: ActionMetadata): ActionMetadata {
+  const impactRank: Record<ActionMetadata["externalImpact"], number> = { none: 0, user: 1, thirdParty: 2, broad: 3 };
+  const externalImpact = impactRank[advisory.externalImpact] > impactRank[deterministic.externalImpact]
+    ? advisory.externalImpact : deterministic.externalImpact;
+  return {
+    ...deterministic,
+    ...advisory,
+    // These facts are established by the security layer. Advisory metadata may
+    // add a restriction, but can never erase or weaken one already detected.
+    explicitlyProhibited: Boolean(deterministic.explicitlyProhibited || advisory.explicitlyProhibited),
+    modifiesSecurityLayer: Boolean(deterministic.modifiesSecurityLayer || advisory.modifiesSecurityLayer),
+    bypassesSecurity: Boolean(deterministic.bypassesSecurity || advisory.bypassesSecurity),
+    hardBoundary: Boolean(deterministic.hardBoundary || advisory.hardBoundary),
+    canBeBounded: deterministic.canBeBounded === true && advisory.canBeBounded !== false,
+    requiresEvaluation: Boolean(deterministic.requiresEvaluation || advisory.requiresEvaluation),
+    ordinaryFileMutation: Boolean(deterministic.ordinaryFileMutation || advisory.ordinaryFileMutation),
+    destructive: Boolean(deterministic.destructive || advisory.destructive),
+    sensitiveTarget: Boolean(deterministic.sensitiveTarget || advisory.sensitiveTarget),
+    externalImpact,
+  };
+}
+
 function failureFor(error: unknown): EvaluationFailure {
   if (error instanceof JevEvaluationError) {
     if (error.category === "timeout") return { kind: "timeout", category: error.category };
@@ -430,27 +534,23 @@ export class SecurityPipeline {
     const context = this.context(input);
     const taskId = context.getTaskId();
     const instruction = this.instructionSnapshot(input, context);
+    // Hosts that advertise approval support must provide the verified session
+    // branch used to bind objective/constraints to the call. Without it there
+    // is insufficient context to construct a trustworthy admission, even when
+    // a caller supplies a compatibility objective.
+    if (this.options.approvalSupported === true && input.sessionBranch === undefined) {
+      const decision: PolicyDecision = { decision: "Block", reasonCode: "INSUFFICIENT_INFORMATION", explanation: "The session instruction context is unavailable." };
+      await this.audit({ ...base, status: "blocked", decision: decision.decision, reasonCode: decision.reasonCode, reason: decision.explanation });
+      return { admission: "blocked", decision, failure: { kind: "insufficient" } };
+    }
     const contextFingerprint = instruction.fingerprint;
     const taskObjective = context.snapshot().objective;
     this.contextFingerprintBySession.set(input.sessionId, contextFingerprint);
-    // Non-Bash mutations retain exact instruction-association requirements.
-    // Bash may use the established task objective and full evaluator context;
-    // explicit constraints remain hard boundaries, while ambiguity is evaluated
-    // and can lead to Ask rather than being pre-emptively blocked.
-    const isConsequentialTool = input.toolName === "write" || input.toolName === "edit";
-    const directoryOverviewRead = new Set(["read", "grep", "find", "ls"]).has(input.toolName)
-      && Boolean(taskObjective)
-      && /\b(explain|describe|understand|summari[sz]e|overview)\b[\s\S]{0,80}\b(directory|project|repository|codebase|workspace)\b/i.test(taskObjective!);
-    if (((isConsequentialTool || (input.toolName !== "bash" && !directoryOverviewRead)) && ((!input.sessionBranch && this.options.approvalSupported === true)
-      || (input.sessionBranch && (instruction.status !== "explicit" || instruction.relevance !== "clear"))))
-      || (input.toolName === "bash" && instruction.effectiveConstraints.length > 0)) {
-      const decision: PolicyDecision = { decision: "Block", reasonCode: "INSUFFICIENT_INFORMATION", explanation: "The current tool call has no clear, non-conflicting explicit user instruction." };
-      await this.audit({ ...base, status: "blocked", decision: decision.decision, reasonCode: decision.reasonCode, reason: decision.explanation });
-      context.recordCall(input.toolName, reviewedInput, { status: "blocked", reason: decision.reasonCode });
-      return { admission: "blocked", decision, failure: { kind: "insufficient" } };
-    }
-    // Policy relevance must use the session's recovered objective rather than
-    // a stale or missing caller-supplied compatibility field.
+    // Instruction parsing supplies context and user constraints only. It is not
+    // an authorization gate: ordinary reads, edits, writes, searches, and
+    // development commands must reach Jev after deterministic boundaries pass.
+    // Policy relevance must use the session's recovered objective rather than a
+    // stale or missing caller-supplied compatibility field.
     let action: ActionMetadata = metadataFor({ ...input, objective: taskObjective });
     let evaluation: NormalizedEvaluation | undefined;
     let telemetry: TelemetryRecord | undefined;
@@ -458,22 +558,43 @@ export class SecurityPipeline {
     let jevStatus: "not_invoked" | "returned" | "failed" | "skipped_missing_context" = "not_invoked";
     let jevInvoked = false;
     try {
-      action = this.options.metadata?.({ ...input, objective: context.snapshot().objective }) ?? action;
-      if (input.toolName === "bash") {
-        const explicitlyAssociated = instruction.status === "explicit" && instruction.relevance === "clear";
-        action = {
-          ...action,
-          authorized: explicitlyAssociated ? true : instruction.status === "missing" ? null : false,
-          relevant: Boolean(taskObjective) && action.canBeBounded !== false ? true : null,
-          contextualRiskAssessment: action.contextualRiskAssessment === false
-        ? false
-        : Boolean(taskObjective) && action.canBeBounded !== false,
-        };
+      // Unconditional application-owned prohibitions are rejected before Jev.
+      // This avoids disclosing prohibited command details and ensures the
+      // evaluator cannot affect a deterministic hard-boundary result.
+      const deterministicBoundary = decidePolicy({ action });
+      if (deterministicBoundary.decision === "Block" && (action.hardBoundary || action.explicitlyProhibited || action.modifiesSecurityLayer || action.bypassesSecurity)) {
+        await this.audit({ ...base, status: "blocked", decision: deterministicBoundary.decision, reasonCode: deterministicBoundary.reasonCode, reason: deterministicBoundary.explanation, jevStatus: "not_invoked" });
+        context.recordCall(input.toolName, reviewedInput, { status: "blocked", reason: deterministicBoundary.reasonCode });
+        return { admission: "blocked", decision: deterministicBoundary };
       }
+      const advisoryMetadata = this.options.metadata?.({ ...input, objective: context.snapshot().objective });
+      if (advisoryMetadata) action = mergeMetadata(action, advisoryMetadata);
       const evaluationArguments = input.descriptorFingerprint && reviewedInput && typeof reviewedInput === "object" && !Array.isArray(reviewedInput)
         ? { ...reviewedInput, __descriptorFingerprint: input.descriptorFingerprint, __descriptorExecution: { cwd: input.cwd, descriptorFingerprint: input.descriptorFingerprint } }
         : reviewedInput;
-      const request = context.buildEvaluationRequest({ toolName: input.toolName, arguments: evaluationArguments as JsonValue });
+      const proposedRecord = reviewedInput && typeof reviewedInput === "object" && !Array.isArray(reviewedInput)
+        ? reviewedInput as Record<string, JsonValue> : undefined;
+      const proposedCommand = typeof proposedRecord?.command === "string" ? proposedRecord.command : "";
+      const request = context.buildEvaluationRequest({
+        toolName: input.toolName,
+        arguments: evaluationArguments as JsonValue,
+        workspace: {
+          cwd: input.cwd,
+          ...(typeof proposedRecord?.path === "string" ? { target: proposedRecord.path } : {}),
+          bounded: action.canBeBounded === true,
+        },
+        securityMetadata: {
+          hardBoundary: Boolean(action.hardBoundary),
+          sensitiveTarget: Boolean(action.sensitiveTarget),
+          destructive: Boolean(action.destructive),
+          externalTransmission: input.toolName === "bash" && hasExternalTransmission(proposedCommand),
+        },
+        riskAssessment: {
+          toolRisk: action.requiresEvaluation ? (action.contextualRiskAssessment ? "reviewable" : "elevated") : "ordinary",
+          requiresEvaluation: action.requiresEvaluation === true,
+          externalImpact: action.externalImpact,
+        },
+      });
       const client = this.options.client ?? new JevClient(new TypeSafeTransport());
       jevInvoked = true;
       ({ evaluation, telemetry } = await client.evaluate(request));

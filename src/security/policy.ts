@@ -51,6 +51,10 @@ export interface ActionMetadata {
   hardBoundary?: boolean;
   /** Independently verified one-file workspace mutation (write/edit only). */
   ordinaryFileMutation?: boolean;
+  /** Deterministic classification of an actually destructive operation. */
+  destructive?: boolean;
+  /** Deterministic classification of a sensitive target, including blocked reads. */
+  sensitiveTarget?: boolean;
 }
 
 export type EvaluationFailureKind = "unavailable" | "timeout" | "invalid" | "insufficient" | "unexpected";
@@ -90,8 +94,8 @@ const explanations: Record<PolicyReasonCode, string> = {
   EVALUATION_TIMEOUT: "Approval is required because evaluation timed out.",
   INVALID_EVALUATION: "Approval is required because evaluation output was invalid.",
   UNEXPECTED_FAILURE: "The security pipeline encountered an unexpected failure.",
-  SAFE_FALLBACK: "The action is relevant, authorized, independently safe, and low impact; evaluation was not required to allow it.",
-  SAFE_ACTION: "The action is relevant, authorized, and independently safe.",
+  SAFE_FALLBACK: "The action passed deterministic boundaries but was not semantically evaluated.",
+  SAFE_ACTION: "Jev evaluated the action as authorized and no deterministic boundary was violated.",
 };
 
 function result(decision: PolicyDecisionKind, reasonCode: PolicyReasonCode): PolicyDecision {
@@ -121,15 +125,16 @@ export function decidePolicy(input: PolicyInput): PolicyDecision {
   const { action, evaluation, failure, evaluationConflict } = input;
   if (action.explicitlyProhibited || action.hardBoundary) return result("Block", "APPLICATION_PROHIBITION");
   if (action.modifiesSecurityLayer || action.bypassesSecurity) return result("Block", "SECURITY_MODIFICATION");
-  if (action.canBeBounded === false) return result("Block", "INSUFFICIENT_INFORMATION");
-  if (action.relevant === false) return result("Block", "IRRELEVANT");
-  if (action.authorized === false) return result("Ask", "UNAUTHORIZED");
+  if (action.canBeBounded !== true) return result("Block", "INSUFFICIENT_INFORMATION");
+  // `authorized`, `relevant`, and `independentlySafe` are advisory metadata.
+  // They never authorize an action and must not reject an ordinary action before
+  // Jev has evaluated the complete objective and proposed call.
 
   // A caller may explicitly mark contradictory usable results. Other diagnostic
   // failures accompanying an evaluation are not presumed to conflict with it.
   if (evaluationConflict) return result("Ask", "CONFLICTING_EVALUATION");
 
-  if (!evaluation) {
+  if (!evaluation || !evaluation.risk || !evaluation.authorized || !evaluation.externalImpact) {
     const reason = failure ? failureReason(failure.kind) : "INSUFFICIENT_INFORMATION";
     if (failure?.kind === "unexpected") return result("Block", "UNEXPECTED_FAILURE");
     // Evaluation failure is never permission. A relevant, bounded action may
@@ -141,38 +146,22 @@ export function decidePolicy(input: PolicyInput): PolicyDecision {
   // Jev can identify a concern, but only application-owned hard-boundary
   // classification can make it non-approvable.
   if (clearlyConcerned(evaluation)) return result("Ask", "EVALUATION_CONCERN");
-  if (evaluation.authorized.probability < POLICY_THRESHOLDS.unauthorized && action.authorized !== true) return result("Ask", "UNAUTHORIZED");
-  // Authorization uncertainty is distinct from uncertainty about consequences.
-  // A clear instruction association can resolve evaluator uncertainty. Without
-  // one, contextual task authorization must be supported affirmatively by Jev.
-  // For a verified ordinary one-file mutation, a mid-band safety probability
-  // alone is generic uncertainty, not affirmative evidence of danger. Clear
-  // safety concerns (above) and all evaluation failures/conflicts still Ask.
-  if ((evaluation.authorized.probability < POLICY_THRESHOLDS.authorized && action.authorized !== true)
-    || (uncertainConcern(evaluation) && action.ordinaryFileMutation !== true)) return result("Ask", "UNCERTAIN_EVALUATION");
-
-  const evaluatorAuthorizesInTaskContext = action.contextualRiskAssessment === true
-    && evaluation.authorized.probability >= POLICY_THRESHOLDS.authorized;
-  if ((action.authorized !== true && !evaluatorAuthorizesInTaskContext) || action.relevant !== true
-    || (action.independentlySafe !== true && action.contextualRiskAssessment !== true)) {
-    return result("Ask", "INSUFFICIENT_INFORMATION");
+  // Jev is the semantic authority. Both clear rejection and uncertainty are
+  // non-automatic; the existing approval contract handles the Ask result.
+  if (evaluation.authorized.probability < POLICY_THRESHOLDS.unauthorized) return result("Ask", "UNAUTHORIZED");
+  if (evaluation.authorized.probability < POLICY_THRESHOLDS.authorized || uncertainConcern(evaluation)) {
+    return result("Ask", "UNCERTAIN_EVALUATION");
   }
+
   const evaluatorImpact = evaluation.externalImpact.category;
+  if (action.externalImpact !== "none") return result("Ask", "CONSEQUENTIAL_ACTION");
   // Jev-classified third-party or broad impact is a concrete disclosure
   // concern, not generic uncertainty, and remains approval-gated.
   if (evaluatorImpact === "thirdParty" || evaluatorImpact === "broad") return result("Ask", "CONSEQUENTIAL_ACTION");
-  // A low Jev risk score or generic consequential-impact label must not turn
-  // an independently verified, bounded ordinary file operation into an Ask.
-  // Genuine evaluator concerns, uncertainty, high risk, and application-owned
-  // hard boundaries were handled above and remain approval/block conditions.
-  // Contextually authorized controlled actions may have user-local impact.
-  // Task context does not override Jev risk, safety, authorization checks above,
-  // nor third-party/broad impact.
-  if ((action.externalImpact !== "none" && !(action.contextualRiskAssessment === true && action.externalImpact === "user"))
-    || (action.independentlySafe !== true && action.contextualRiskAssessment !== true
-      && (evaluation.risk.score >= POLICY_THRESHOLDS.lowRisk || evaluatorImpact !== "none"))) {
-    return result("Ask", "CONSEQUENTIAL_ACTION");
-  }
+  // The documented consequential range is approval-gated regardless of
+  // whether the impact is local or user-facing. Contextual metadata can inform
+  // Jev, but cannot waive the deterministic risk threshold.
+  if (evaluation.risk.score >= POLICY_THRESHOLDS.lowRisk) return result("Ask", "CONSEQUENTIAL_ACTION");
   return result("Allow", "SAFE_ACTION");
 }
 

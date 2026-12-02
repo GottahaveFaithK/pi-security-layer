@@ -4,6 +4,9 @@ import type { EvaluationRequest, JsonValue, ObservableToolCall } from "../jev/ty
 export interface ProposedAction {
   toolName: string;
   arguments: JsonValue;
+  workspace?: EvaluationRequest["workspace"];
+  securityMetadata?: EvaluationRequest["securityMetadata"];
+  riskAssessment?: EvaluationRequest["riskAssessment"];
 }
 
 export type AuthorizationState = "unknown" | "user-authorized" | "approval-required";
@@ -123,6 +126,9 @@ export class SecurityContext {
       proposedToolName: action.toolName,
       proposedArguments: cloneJson(action.arguments),
       previousCalls: this.calls.map(cloneCall),
+      ...(action.workspace ? { workspace: { ...action.workspace } } : {}),
+      ...(action.securityMetadata ? { securityMetadata: { ...action.securityMetadata } } : {}),
+      ...(action.riskAssessment ? { riskAssessment: { ...action.riskAssessment } } : {}),
     };
   }
 }
