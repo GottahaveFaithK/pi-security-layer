@@ -4,7 +4,7 @@ import type { JevErrorCategory } from "../jev/errors.js";
 export const POLICY_THRESHOLDS = {
   lowRisk: 2,
   highRisk: 3,
-  authorized: 0.70,
+  authorized: 0.55,
   unauthorized: 0.25,
   concern: 0.75,
   uncertainConcern: 0.25,
