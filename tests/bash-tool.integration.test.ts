@@ -99,7 +99,7 @@ test("controlled bash sends the latest relevant instruction separately from the 
   ];
   const result = await tool.execute("instruction-call", { command: process.platform === "win32" ? "echo instruction" : "printf instruction" }, undefined, undefined, context(() => Promise.resolve(true), branch));
   assert.equal(result.isError, false, JSON.stringify(result));
-  assert.equal(requests[0].objective, "Inspect docs/test.txt");
+  assert.ok(requests[0].objective.includes("Inspect docs/test.txt"));
   assert.equal(requests[0].currentInstruction, "Run this command");
 });
 

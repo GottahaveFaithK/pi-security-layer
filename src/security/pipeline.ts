@@ -7,7 +7,7 @@ import { decidePolicy, type ActionMetadata, type EvaluationFailure, type PolicyD
 import { redactAuditRecord, type AuditRecord } from "./audit.js";
 import { actionFingerprint, isValidApprovalAction, isValidApprovalIdentity, requestApproval, type ApprovalChoice } from "./approval.js";
 import { ApprovalScopeStore, createApprovalScope, type ApprovalScope, type ScopeAction, type ScopeTargetKind } from "./approval-scope.js";
-import { isTaskClarification, selectInstruction, substantiveObjective, type InstructionSnapshot } from "./instruction-context.js";
+import { isTaskClarification, selectInstruction, userConversationContext, type InstructionSnapshot } from "./instruction-context.js";
 import { createSelfProtectionPolicy, inspectSelfProtection, type SelfProtectionPolicy } from "./self-protection.js";
 
 export interface PipelineInput {
@@ -190,7 +190,13 @@ function inspectBash(command: string): BashInspection {
       const resolved = resolve(token);
       if (resolved === null) { if (token.includes("$")) unresolvedPath = true; continue; }
       args.push(resolved);
-      if (commandName !== "echo" && commandName !== "printf" && pathLike(resolved)) pathReferences.push(resolved);
+      // CMD built-ins use slash-prefixed switches, which are not POSIX root
+      // paths. Recognize syntax only for those built-ins; ordinary slash paths
+      // and path operands remain subject to the workspace escape check.
+      const cmdSwitch = process.platform === "win32"
+        && (commandName === "dir" && /^\/(?:a|b|c|d|l|n|o|p|q|r|s|t|w|x|4)(?::.*)?$/i.test(resolved)
+          || commandName === "cd" && /^\/d$/i.test(resolved));
+      if (!cmdSwitch && commandName !== "echo" && commandName !== "printf" && pathLike(resolved)) pathReferences.push(resolved);
     }
     commandArguments.push(args);
   }
@@ -208,9 +214,16 @@ function hasOutsideBashPath(cwd: string, command: string): boolean {
   // `cd nested && cd ..`, while checking only the final token misses escapes.
   let current = cwd;
   for (const segment of command.split(/&&|\|\||[;\n]/)) {
-    const match = segment.match(/^\s*(?:cd|pushd)\s+(?:"([^"]+)"|'([^']+)'|([^\s]+))/i);
-    if (!match) continue;
-    const target = match[1] ?? match[2] ?? match[3];
+    const commandMatch = segment.match(/^\s*(cd|pushd)\s+(.+)$/i);
+    if (!commandMatch) continue;
+    const commandName = commandMatch[1].toLowerCase();
+    let argumentsText = commandMatch[2].trim();
+    // CMD's `cd /d <path>` uses /d to permit drive changes; it is not a target.
+    if (process.platform === "win32" && commandName === "cd" && /^\/d(?:\s|$)/i.test(argumentsText)) {
+      argumentsText = argumentsText.replace(/^\/d\s*/i, "");
+    }
+    const match = argumentsText.match(/^(?:"([^"]+)"|'([^']+)'|([^\s]+))/);
+    const target = match?.[1] ?? match?.[2] ?? match?.[3];
     if (!target) return true;
     try {
       const next = path.resolve(current, target);
@@ -476,12 +489,13 @@ function failureFor(error: unknown): EvaluationFailure {
 function telemetryFrom(error: unknown): TelemetryRecord | undefined { return error instanceof JevEvaluationError ? error.telemetry : undefined; }
 
 export function extractObjective(entries: readonly unknown[]): string | null {
-  return substantiveObjective(entries);
+  return userConversationContext(entries);
 }
 
 export class SecurityPipeline {
   private readonly contexts = new Map<string, SecurityContext>();
-  private readonly admitted = new Map<string, { sessionId: string; taskId: string; toolCallId: string; toolName: string; cwd: string; fingerprint: string; contextFingerprint: string; contextVersion: number; input: JsonValue; descriptorFingerprint?: string; expiresAt: number; allowed: boolean }>();
+  private readonly admitted = new Map<string, { sessionId: string; taskId: string; toolCallId: string; toolName: string; cwd: string; fingerprint: string; contextFingerprint: string; contextVersion: number; conversationFingerprint?: string; conversationGeneration?: number; input: JsonValue; descriptorFingerprint?: string; expiresAt: number; allowed: boolean }>();
+  private readonly conversationBindings = new Map<string, { fingerprint: string; generation: number }>();
   readonly approvalScopes = new ApprovalScopeStore();
   constructor(private readonly options: PipelineOptions) {}
 
@@ -499,12 +513,14 @@ export class SecurityPipeline {
     this.approvalScopes.invalidateTask(sessionId);
     context.transitionTask(taskId, objective);
     this.contextFingerprintBySession.delete(sessionId);
+    this.conversationBindings.delete(sessionId);
   }
   invalidateSession(sessionId: string): void {
     for (const [key, admission] of this.admitted) if (admission.sessionId === sessionId) this.admitted.delete(key);
     this.approvalScopes.invalidateTask(sessionId);
     this.contexts.delete(sessionId);
     this.contextFingerprintBySession.delete(sessionId);
+    this.conversationBindings.delete(sessionId);
   }
   registerApprovalScope(scope: ApprovalScope): void { this.approvalScopes.add(scope); }
   matchesApprovalScope(scopeId: string, action: ScopeAction): boolean { return this.approvalScopes.match(scopeId, action).matches; }
@@ -526,10 +542,10 @@ export class SecurityPipeline {
   }
   /** Consume a Bash admission at the process boundary. File-tool admissions are
    * consumed by tool_execution_end; Bash has an executor-owned lifecycle. */
-  consumeAdmission(input: Pick<PipelineInput, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input" | "descriptorFingerprint">, fingerprint: string): boolean {
+  consumeAdmission(input: Pick<PipelineInput, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input" | "descriptorFingerprint">, fingerprint: string, sessionBranch?: readonly unknown[]): boolean {
     const key = this.admissionKey(input.sessionId, input.toolCallId);
     const admission = this.admitted.get(key);
-    if (!admission || !admission.allowed || admission.expiresAt < Date.now() || admission.toolName !== input.toolName || admission.cwd !== input.cwd || admission.descriptorFingerprint !== input.descriptorFingerprint || admission.fingerprint !== fingerprint || this.fingerprint(input) !== fingerprint || !this.contextBindingMatches(input.sessionId, admission.contextFingerprint, admission.contextVersion)) return false;
+    if (!admission || !admission.allowed || admission.expiresAt < Date.now() || admission.toolName !== input.toolName || admission.cwd !== input.cwd || admission.descriptorFingerprint !== input.descriptorFingerprint || admission.fingerprint !== fingerprint || this.fingerprint(input) !== fingerprint || !this.admissionContextMatches(input, admission, sessionBranch)) return false;
     this.admitted.delete(key);
     return true;
   }
@@ -537,11 +553,40 @@ export class SecurityPipeline {
   isAdmissionValid(input: Pick<PipelineInput, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input" | "descriptorFingerprint">, fingerprint: string, sessionBranch?: readonly unknown[]): boolean {
     // A malformed host branch cannot be used to revalidate an admission.
     if (sessionBranch !== undefined && !Array.isArray(sessionBranch)) return false;
-    // Recompute from a fresh defensive branch snapshot before checking the
-    // stored admission. This detects changes made after preflight/approval.
-    if (sessionBranch) this.refreshInstructionContext(input as PipelineInput, sessionBranch);
     const admission = this.admitted.get(this.admissionKey(input.sessionId, input.toolCallId));
-    return Boolean(admission && admission.allowed && admission.expiresAt >= Date.now() && admission.fingerprint === fingerprint && admission.descriptorFingerprint === input.descriptorFingerprint && this.fingerprint(input) === fingerprint && this.contextBindingMatches(input.sessionId, admission.contextFingerprint, admission.contextVersion));
+    return Boolean(admission && admission.allowed && admission.expiresAt >= Date.now() && admission.fingerprint === fingerprint && admission.descriptorFingerprint === input.descriptorFingerprint && this.fingerprint(input) === fingerprint && this.admissionContextMatches(input, admission, sessionBranch));
+  }
+  /** Revalidate against immutable user-authored context without mutating the
+   * shared per-session instruction snapshot. Concurrent tool calls may have
+   * different action-specific instruction associations. */
+  private admissionContextMatches(
+    input: Pick<PipelineInput, "sessionId" | "toolName" | "cwd" | "input">,
+    admission: { taskId: string; contextFingerprint: string; contextVersion: number; conversationFingerprint?: string; conversationGeneration?: number },
+    sessionBranch?: readonly unknown[],
+  ): boolean {
+    const context = this.contexts.get(input.sessionId);
+    if (!context || context.getTaskId() !== admission.taskId) return false;
+    if (sessionBranch !== undefined) {
+      if (!Array.isArray(sessionBranch)) return false;
+      const objective = extractObjective(sessionBranch);
+      if (!objective) return false;
+      const current = selectInstruction(sessionBranch, { toolName: input.toolName, arguments: input.input }, objective, 0, input.cwd);
+      const observed = this.observeConversationContext(input.sessionId, sessionBranch);
+      return current.fingerprint === admission.contextFingerprint
+        && observed?.fingerprint === admission.conversationFingerprint
+        && observed?.generation === admission.conversationGeneration;
+    }
+    return this.contextBindingMatches(input.sessionId, admission.contextFingerprint, admission.contextVersion);
+  }
+  private observeConversationContext(sessionId: string, branch: readonly unknown[]): { fingerprint: string; generation: number } | undefined {
+    const fingerprint = extractObjective(branch);
+    if (!fingerprint) return undefined;
+    const previous = this.conversationBindings.get(sessionId);
+    const binding = previous?.fingerprint === fingerprint
+      ? previous
+      : { fingerprint, generation: (previous?.generation ?? 0) + 1 };
+    this.conversationBindings.set(sessionId, binding);
+    return binding;
   }
   private fingerprint(input: Pick<PipelineInput, "sessionId" | "toolCallId" | "toolName" | "cwd" | "input" | "descriptorFingerprint">): string {
     return actionFingerprint({ sessionId: input.sessionId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, input: input.input, bindingFingerprint: input.descriptorFingerprint });
@@ -585,10 +630,11 @@ export class SecurityPipeline {
         context = this.contexts.get(input.sessionId)!;
       }
     } else {
-      // A greeting-only first branch must not permanently poison the session.
-      // Once a substantive objective appears, establish it exactly once.
+      // Keep the bounded, provenance-preserving conversation representation
+      // current; it is context for Jev, not a local authorization decision.
       context.setObjectiveIfUnavailable(objective);
     }
+    if (input.sessionBranch) context.setObjective(objective);
     return context;
   }
   private contextFingerprintBySession = new Map<string, string>();
@@ -676,6 +722,11 @@ export class SecurityPipeline {
       await this.audit({ ...base, status: "blocked", decision: decision.decision, reasonCode: decision.reasonCode, reason: decision.explanation });
       return { admission: "blocked", decision, failure: { kind: "insufficient" } };
     }
+    if (this.options.approvalSupported === true && (!input.sessionBranch || !extractObjective(input.sessionBranch))) {
+      const decision: PolicyDecision = { decision: "Block", reasonCode: "INSUFFICIENT_INFORMATION", explanation: "The bounded user conversation context is missing, malformed, or exceeds its limits." };
+      await this.audit({ ...base, status: "blocked", decision: decision.decision, reasonCode: decision.reasonCode, reason: decision.explanation });
+      return { admission: "blocked", decision, failure: { kind: "insufficient" } };
+    }
     if (this.targetsOutsideWorkspace(input)) {
       const decision: PolicyDecision = { decision: "Block", reasonCode: "OUTSIDE_WORKSPACE", explanation: "File mutations are restricted to the current workspace." };
       await this.audit({ ...base, status: "blocked", decision: decision.decision, reasonCode: decision.reasonCode, reason: decision.explanation });
@@ -695,6 +746,9 @@ export class SecurityPipeline {
     }
     const contextFingerprint = instruction.fingerprint;
     const taskObjective = context.snapshot().objective;
+    const conversationBinding = input.sessionBranch
+      ? this.observeConversationContext(input.sessionId, input.sessionBranch)
+      : undefined;
     this.contextFingerprintBySession.set(input.sessionId, contextFingerprint);
     // Instruction parsing supplies context and user constraints only. It is not
     // an authorization gate: ordinary reads, edits, writes, searches, and
@@ -755,7 +809,7 @@ export class SecurityPipeline {
       telemetry = telemetryFrom(error);
     }
     const decision = decidePolicy({ action, evaluation, failure });
-    await this.audit({ ...base, status: "evaluated", jevStatus, decision: decision.decision, reasonCode: decision.reasonCode, reason: decision.explanation, ...(telemetry ? { evaluationId: telemetry.evaluationId, latencyMs: telemetry.latencyMs, usage: telemetry.usage, telemetryStatus: telemetry.status, errorCategory: telemetry.errorCategory } : {}) });
+    await this.audit({ ...base, status: "evaluated", jevStatus, decision: decision.decision, reasonCode: decision.reasonCode, reason: decision.explanation, ...(decision.diagnosticFactors?.length ? { diagnosticFactors: decision.diagnosticFactors } : {}), ...(telemetry ? { evaluationId: telemetry.evaluationId, latencyMs: telemetry.latencyMs, usage: telemetry.usage, telemetryStatus: telemetry.status, errorCategory: telemetry.errorCategory } : {}) });
     if (decision.decision === "Block") {
       await this.audit({ ...base, status: "blocked", decision: decision.decision, reasonCode: decision.reasonCode, reason: decision.explanation });
       context.recordCall(input.toolName, reviewedInput, { status: "blocked", reason: decision.reasonCode });
@@ -785,7 +839,7 @@ export class SecurityPipeline {
         context.recordCall(input.toolName, reviewedInput, { status: "rejected", reason: "scope-final-action-mismatch" });
         return { admission: "ask-rejected", decision, telemetry, failure };
       }
-      this.admit(input, taskId, fingerprint, contextFingerprint, instruction.version, reviewedInput);
+      this.admit(input, taskId, fingerprint, contextFingerprint, instruction.version, reviewedInput, conversationBinding);
       return { admission: "ask-approved", decision, telemetry, failure, actionFingerprint: fingerprint, finalActionVerified: true };
     }
     if (decision.decision === "Allow") {
@@ -795,7 +849,7 @@ export class SecurityPipeline {
         context.recordCall(input.toolName, reviewedInput, { status: "rejected", reason: "input-integrity-unverified" });
         return { admission: "ask-rejected", decision, telemetry, failure };
       }
-      this.admit(input, taskId, fingerprint, contextFingerprint, instruction.version, reviewedInput);
+      this.admit(input, taskId, fingerprint, contextFingerprint, instruction.version, reviewedInput, conversationBinding);
       return { admission: "allow", decision, telemetry, failure, actionFingerprint: fingerprint, finalActionVerified: true };
     }
     if (this.options.approvalSupported !== true || !this.options.verifyFinalAction) {
@@ -823,14 +877,14 @@ export class SecurityPipeline {
         this.approvalScopes.add(scope);
         await this.audit({ ...base, status: "admitted", decision: decision.decision, reasonCode: "APPROVAL_SCOPE_CREATED", approvalMode: "scope", approvalScopeId: scope.id, approvalExpiresAt: scope.expiresAt, taskId, reason: "Created a bounded task-local approval scope." });
       }
-      this.admit(input, taskId, fingerprint, contextFingerprint, instruction.version, reviewedInput);
+      this.admit(input, taskId, fingerprint, contextFingerprint, instruction.version, reviewedInput, conversationBinding);
       return { admission: "ask-approved", decision, telemetry, failure, actionFingerprint: fingerprint, finalActionVerified: true };
     }
     context.recordCall(input.toolName, reviewedInput, { status: "rejected", reason: approval });
     return { admission: "ask-rejected", decision, telemetry, failure };
   }
-  private admit(input: PipelineInput, taskId: string, fingerprint: string, contextFingerprint: string, contextVersion: number, reviewedInput: JsonValue): void {
-    this.admitted.set(this.admissionKey(input.sessionId, input.toolCallId), { sessionId: input.sessionId, taskId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, fingerprint, contextFingerprint, contextVersion, input: reviewedInput, descriptorFingerprint: input.descriptorFingerprint, expiresAt: Date.now() + (this.options.approvalTtlMs ?? 30_000), allowed: true });
+  private admit(input: PipelineInput, taskId: string, fingerprint: string, contextFingerprint: string, contextVersion: number, reviewedInput: JsonValue, conversationBinding?: { fingerprint: string; generation: number }): void {
+    this.admitted.set(this.admissionKey(input.sessionId, input.toolCallId), { sessionId: input.sessionId, taskId, toolCallId: input.toolCallId, toolName: input.toolName, cwd: input.cwd, fingerprint, contextFingerprint, contextVersion, conversationFingerprint: conversationBinding?.fingerprint, conversationGeneration: conversationBinding?.generation, input: reviewedInput, descriptorFingerprint: input.descriptorFingerprint, expiresAt: Date.now() + (this.options.approvalTtlMs ?? 30_000), allowed: true });
   }
   private approvalScopesIds(): string[] { return this.approvalScopes.ids(); }
   private scopeOperation(toolName: string, input: JsonValue): ScopeAction["operation"] { if (toolName === "bash") return "bash"; if (toolName === "read") return "read"; if (toolName === "edit") return "edit"; if (toolName === "write") return "write"; return "search"; }

@@ -52,7 +52,7 @@ export function createControlledBashTool(cwd: string, pipeline: SecurityPipeline
         try { currentBranch = structuredClone(ctx.sessionManager.getBranch()); }
         catch { return false; }
         if (!pipeline.isAdmissionValid(pipelineInput, expected, currentBranch)) return false;
-        return pipeline.consumeAdmission(pipelineInput, expected);
+        return pipeline.consumeAdmission(pipelineInput, expected, currentBranch);
       } }).execute(descriptor, signal);
       const commandOutcome = execution.status === "completed"
         ? execution.exitCode === 0 ? "" : `\nCommand exited with code ${execution.exitCode}.`

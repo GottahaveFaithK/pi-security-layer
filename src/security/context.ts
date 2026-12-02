@@ -82,12 +82,18 @@ export class SecurityContext {
     this.currentInstruction = null;
     this.constraints = [];
     this.authorization = "unknown";
-    this.calls.length = 0;
+    // Keep the bounded session execution history. A new task invalidates
+    // approvals/scopes, but does not erase potentially relevant Jev context.
     this.contextFingerprint = null;
     this.contextVersion += 1;
   }
   setConstraints(constraints: readonly string[]): void { this.constraints = [...new Set(constraints.filter((item) => typeof item === "string" && item.trim()).map((item) => item.trim()))]; }
   setAuthorization(state: AuthorizationState): void { this.authorization = state; }
+
+  /** Replace the evaluation context with the current validated conversation representation. */
+  setObjective(objective: string | null | undefined): void {
+    this.objective = typeof objective === "string" && objective.trim() ? objective.trim() : null;
+  }
 
   /** Establish the first valid objective, but never replace an established one. */
   setObjectiveIfUnavailable(objective: string | null | undefined): boolean {

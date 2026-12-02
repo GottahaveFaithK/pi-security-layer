@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { explicitUserInstructions, isTaskClarification, selectInstruction, snapshotInstruction, substantiveObjective } from "../src/security/instruction-context.js";
+import { explicitUserInstructions, isTaskClarification, selectInstruction, snapshotInstruction, userConversationContext } from "../src/security/instruction-context.js";
 
 test("selects the latest clear explicit instruction for a target", () => {
   const branch = [
@@ -13,26 +13,24 @@ test("selects the latest clear explicit instruction for a target", () => {
   assert.equal(result.status, "explicit");
 });
 
-test("ignores conversational turns when selecting the broader objective", () => {
+test("conversation context retains all user turns regardless of verb and order", () => {
   const branch = [
     { type: "message", message: { role: "user", content: "Hello" } },
-    { type: "message", message: { role: "user", content: "Can you help?" } },
-    { type: "message", message: { role: "user", content: "Create docs/test.txt" } },
+    { type: "message", message: { role: "user", content: "Tell me about this project" } },
+    { type: "message", message: { role: "user", content: "Do not read .env" } },
   ];
-  assert.equal(substantiveObjective(branch), "Create docs/test.txt");
+  const context = userConversationContext(branch);
+  assert.ok(context);
+  assert.ok(context.indexOf("Hello") < context.indexOf("Tell me about this project"));
+  assert.ok(context.indexOf("Tell me about this project") < context.indexOf("Do not read .env"));
+  assert.match(context, /context is not authorization/);
 });
 
-test("leaves the broader objective unavailable without a substantive task", () => {
-  assert.equal(substantiveObjective([
-    { type: "message", message: { role: "user", content: "Hi" } },
-    { type: "message", message: { role: "user", content: "Please continue" } },
-  ]), null);
-});
-
-test("recognizes conservative task-bearing objective verbs", () => {
-  for (const text of ["Analyze the project", "Prepare a backup", "Investigate the failing test", "Review the implementation", "Implement a feature", "Debug the project", "Build the application", "Test the module", "Explain the current directory"]) {
-    assert.equal(substantiveObjective([{ type: "message", message: { role: "user", content: text } }]), text);
-  }
+test("conversation context rejects missing, malformed, or oversized history without truncation", () => {
+  assert.equal(userConversationContext([]), null);
+  assert.equal(userConversationContext([{ type: "message", message: { role: "user", content: [] } }]), null);
+  assert.equal(userConversationContext(Array.from({ length: 17 }, (_, i) => ({ type: "message", message: { role: "user", content: `turn ${i}` } }))), null);
+  assert.equal(userConversationContext([{ type: "message", message: { role: "user", content: "x".repeat(2049) } }]), null);
 });
 
 test("recognizes only bounded filename/content clarification turns", () => {
@@ -202,7 +200,7 @@ for (const [name, messages] of [
   test(`preserves the matching package read instruction with ${name}`, () => {
     const branch = [packageUser, ...messages.map((message) => ({ type: "message", message }))];
     assert.deepEqual(explicitUserInstructions(branch), [packageRequest]);
-    assert.equal(substantiveObjective(branch), packageRequest);
+    assert.ok(userConversationContext(branch)?.includes(packageRequest));
     const result = selectInstruction(branch, packageRead, packageRequest);
     assert.equal(result.status, "explicit");
     assert.equal(result.relevance, "clear");
@@ -223,14 +221,15 @@ test("Pi system declarations and patches neither invalidate nor authorize user i
     { type: "message", message: { role: "assistant", content: [{ type: "thinking", thinking: "" }, packageToolCall] } },
     systems[2]];
   assert.deepEqual(explicitUserInstructions(branch), [packageRequest]);
-  assert.equal(substantiveObjective(branch), packageRequest);
-  const result = selectInstruction(branch, packageRead, substantiveObjective(branch));
+  const conversation = userConversationContext(branch);
+  assert.ok(conversation?.includes(packageRequest));
+  const result = selectInstruction(branch, packageRead, conversation);
   assert.equal(result.status, "explicit");
   assert.equal(result.relevance, "clear");
   assert.equal(result.currentInstruction, packageRequest);
   assert.deepEqual(result.effectiveConstraints, []);
-  assert.equal(result.fingerprint, selectInstruction([packageUser], packageRead, packageRequest).fingerprint);
-  assert.equal(substantiveObjective(systems), null);
+  assert.equal(result.fingerprint, selectInstruction([packageUser], packageRead, conversation).fingerprint);
+  assert.equal(userConversationContext(systems), null);
   assert.equal(selectInstruction(systems, packageRead, null).status, "missing");
   assert.equal(selectInstruction([...branch, { type: "message", message: { role: "user", content: [] } }], packageRead, packageRequest).status, "ambiguous");
 });

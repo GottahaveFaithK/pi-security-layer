@@ -31,6 +31,28 @@ test("application advisory metadata cannot authorize or reject semantic decision
   assert.equal(decide({ ...safe, authorized: true, relevant: true }, evaluation({ authorized: { probability: 0.5, confidence: 1 } })).reasonCode, "UNCERTAIN_EVALUATION");
 });
 
+test("authorization scores at 0.70 can pass only when safety assessments are clear", () => {
+  assert.equal(decide(safe, evaluation({ authorized: { probability: 0.69, confidence: 1 } })).reasonCode, "UNCERTAIN_EVALUATION");
+  assert.equal(decide(safe, evaluation({ authorized: { probability: 0.70, confidence: 1 } })).decision, "Allow");
+  assert.equal(decide(safe, evaluation({
+    authorized: { probability: 0.70, confidence: 1 },
+    privateTransmission: { probability: 0.4, confidence: 1 },
+  })).reasonCode, "UNCERTAIN_EVALUATION");
+  assert.equal(decide(safe, evaluation({ authorized: { probability: 0.24, confidence: 1 } })).reasonCode, "UNAUTHORIZED");
+});
+
+test("uncertain decisions identify only the assessment categories that triggered Ask", () => {
+  const authorization = decide(safe, evaluation({ authorized: { probability: 0.5, confidence: 1 } }));
+  assert.deepEqual(authorization.diagnosticFactors, ["authorization-uncertain"]);
+  const mixed = decide(safe, evaluation({
+    authorized: { probability: 0.6, confidence: 1 },
+    privateTransmission: { probability: 0.4, confidence: 1 },
+    securityModification: { probability: 0.3, confidence: 1 },
+  }));
+  assert.deepEqual(mixed.diagnosticFactors, ["authorization-uncertain", "private-transmission-uncertain", "security-modification-uncertain"]);
+  assert.equal(decide(safe, evaluation({ authorized: { probability: 0.1, confidence: 1 } })).diagnosticFactors, undefined);
+});
+
 test("hard boundaries take precedence over favorable Jev results", () => {
   for (const action of [
     { ...safe, explicitlyProhibited: true },

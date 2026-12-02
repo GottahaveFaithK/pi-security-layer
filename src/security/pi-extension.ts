@@ -72,9 +72,10 @@ export default function securityLayer(pi: ExtensionAPI): void {
     metrics.start(sessionId);
     pipeline.startTask(sessionId, `task-${sessionId}-${++taskSequence}`);
   });
-  // Pi has no dedicated task-transition event. New user requests start a new
-  // task, except a narrowly evidenced filename/content clarification of one
-  // pending file request. Tool follow-up runs do not reset task-local scopes.
+  // Pi has no dedicated task-transition event. This heuristic only controls
+  // task-local approval-scope lifetime; it never filters user-message context.
+  // The pipeline rebuilds Jev's bounded transcript from the live branch and
+  // preserves a separate bounded execution history across task transitions.
   pi.on("before_agent_start", (event, ctx) => {
     if (event.messageType !== "user") return;
     const sessionId = ctx.sessionManager.getSessionId();

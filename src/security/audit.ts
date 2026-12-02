@@ -12,6 +12,8 @@ export interface AuditRecord {
   decision?: string;
   reasonCode?: string;
   reason?: string;
+  /** Non-sensitive assessment categories explaining an uncertainty Ask. */
+  diagnosticFactors?: string[];
   parentToolCallId?: string;
   evaluationId?: string;
   actionFingerprint?: string;

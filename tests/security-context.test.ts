@@ -15,6 +15,16 @@ test("preserves objective, outcomes, and FIFO eviction", () => {
   assert.deepEqual(snapshot.previousCalls[1]?.outcome, { status: "done" });
 });
 
+test("retains only bounded execution history across task transitions", () => {
+  const context = new SecurityContext("first task", 2);
+  context.recordCall("read-first", { path: "one.txt" }, { text: "first result" });
+  context.transitionTask("second-task", "second task context");
+  context.recordCall("read-second", { path: "two.txt" }, { text: "second result" });
+  context.recordCall("build", { command: "npm run build" }, { exitCode: 0 });
+  assert.deepEqual(context.snapshot().previousCalls.map((item) => item.toolName), ["read-second", "build"]);
+  assert.equal(context.snapshot().objective, "second task context");
+});
+
 test("uses the default bound of eight", () => {
   const context = new SecurityContext("objective");
   for (let index = 0; index < 9; index += 1) context.recordCall(String(index), index);

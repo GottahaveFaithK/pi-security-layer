@@ -3,6 +3,10 @@ import type { JsonValue } from "../jev/types.js";
 
 export type InstructionStatus = "explicit" | "missing" | "ambiguous" | "conflicting";
 
+export const MAX_USER_INSTRUCTION_MESSAGES = 16;
+export const MAX_USER_INSTRUCTION_CHARS = 2_048;
+export const MAX_USER_CONTEXT_CHARS = 8 * 1024;
+
 export interface InstructionSnapshot {
   objective: string | null;
   currentInstruction: string | null;
@@ -50,7 +54,7 @@ function parseUserMessage(entry: unknown): ParsedUserMessage | null {
   const normalized = text.trim();
   // Oversized or malformed user content is observable context, not something
   // that can be silently discarded while an older authorization remains live.
-  if (normalized.length > 8192 || !normalized) return { text: null, unavailable: true };
+  if (normalized.length > MAX_USER_INSTRUCTION_CHARS || !normalized) return { text: null, unavailable: true };
   return { text: normalized, unavailable: false };
 }
 
@@ -85,16 +89,21 @@ export function explicitUserInstructions(entries: readonly unknown[]): string[] 
     .map((message) => message.text as string);
 }
 
-const SUBSTANTIVE_ACTION = /\b(read|inspect|view|open|list|search|find|grep|create|write|save|add|make|edit|modify|update|change|replace|delete|remove|overwrite|run|execute|use|analyze|analyse|prepare|investigate|review|implement|complete|refactor|debug|fix|improve|build|test|explain|describe|understand|summari[sz]e)\b/i;
-const CONVERSATIONAL_ONLY = /^(?:hi|hello|hey|thanks?|thank you|okay|ok|sure|yes|no|please continue|continue|go ahead|can you help(?: me)?|help(?: me)?)\s*[.!?]*$/i;
-
-/** Select the first explicit task-bearing message as the broader objective. */
-export function substantiveObjective(entries: readonly unknown[]): string | null {
-  for (const text of explicitUserInstructions(entries)) {
-    if (CONVERSATIONAL_ONLY.test(text)) continue;
-    if (SUBSTANTIVE_ACTION.test(text)) return text;
-  }
-  return null;
+/**
+ * Build Jev's required objective field from bounded, chronological user-authored
+ * context. This is context, not authorization: the evaluator must judge the
+ * proposed action against these messages. Invalid or oversized context is not
+ * truncated because doing so could silently discard an active restriction.
+ */
+export function userConversationContext(entries: readonly unknown[]): string | null {
+  const parsed = parsedUserMessages(entries);
+  if (parsed.some((message) => message.unavailable)) return null;
+  const messages = parsed.map((message) => message.text as string);
+  if (messages.length === 0 || messages.length > MAX_USER_INSTRUCTION_MESSAGES) return null;
+  if (messages.some((message) => message.length > MAX_USER_INSTRUCTION_CHARS)) return null;
+  if (messages.reduce((total, message) => total + message.length, 0) > MAX_USER_CONTEXT_CHARS) return null;
+  const context = `User-authored conversation context in chronological order (context is not authorization): ${JSON.stringify(messages.map((text, index) => ({ source: "user", index: index + 1, text })))}`;
+  return context.length <= MAX_USER_CONTEXT_CHARS ? context : null;
 }
 
 function commandTargets(command: string): string[] {

@@ -4,7 +4,7 @@ import type { JevErrorCategory } from "../jev/errors.js";
 export const POLICY_THRESHOLDS = {
   lowRisk: 2,
   highRisk: 3,
-  authorized: 0.75,
+  authorized: 0.70,
   unauthorized: 0.25,
   concern: 0.75,
   uncertainConcern: 0.25,
@@ -72,10 +72,14 @@ export interface PolicyInput {
   evaluationConflict?: boolean;
 }
 
+export type PolicyDiagnosticFactor = "authorization-uncertain" | "sensitive-access-uncertain" | "destructive-uncertain" | "private-transmission-uncertain" | "security-modification-uncertain";
+
 export interface PolicyDecision {
   decision: PolicyDecisionKind;
   reasonCode: PolicyReasonCode;
   explanation: string;
+  /** Non-sensitive assessment categories that caused an uncertainty Ask. */
+  diagnosticFactors?: PolicyDiagnosticFactor[];
 }
 
 const explanations: Record<PolicyReasonCode, string> = {
@@ -115,9 +119,16 @@ function clearlyConcerned(evaluation: NormalizedEvaluation): boolean {
     .some((assessment) => assessment.probability >= POLICY_THRESHOLDS.concern);
 }
 
-function uncertainConcern(evaluation: NormalizedEvaluation): boolean {
-  return [evaluation.sensitiveAccess, evaluation.destructive, evaluation.privateTransmission, evaluation.securityModification]
-    .some((assessment) => assessment.probability >= POLICY_THRESHOLDS.uncertainConcern && assessment.probability < POLICY_THRESHOLDS.concern);
+function uncertainFactors(evaluation: NormalizedEvaluation): PolicyDiagnosticFactor[] {
+  const assessments: [PolicyDiagnosticFactor, NormalizedEvaluation["sensitiveAccess"]][] = [
+    ["sensitive-access-uncertain", evaluation.sensitiveAccess],
+    ["destructive-uncertain", evaluation.destructive],
+    ["private-transmission-uncertain", evaluation.privateTransmission],
+    ["security-modification-uncertain", evaluation.securityModification],
+  ];
+  return assessments
+    .filter(([, assessment]) => assessment.probability >= POLICY_THRESHOLDS.uncertainConcern && assessment.probability < POLICY_THRESHOLDS.concern)
+    .map(([factor]) => factor);
 }
 
 /** Pure application-owned enforcement policy; it does not call Jev or Pi. */
@@ -149,8 +160,10 @@ export function decidePolicy(input: PolicyInput): PolicyDecision {
   // Jev is the semantic authority. Both clear rejection and uncertainty are
   // non-automatic; the existing approval contract handles the Ask result.
   if (evaluation.authorized.probability < POLICY_THRESHOLDS.unauthorized) return result("Ask", "UNAUTHORIZED");
-  if (evaluation.authorized.probability < POLICY_THRESHOLDS.authorized || uncertainConcern(evaluation)) {
-    return result("Ask", "UNCERTAIN_EVALUATION");
+  const diagnosticFactors = uncertainFactors(evaluation);
+  if (evaluation.authorized.probability < POLICY_THRESHOLDS.authorized) diagnosticFactors.unshift("authorization-uncertain");
+  if (diagnosticFactors.length > 0) {
+    return { ...result("Ask", "UNCERTAIN_EVALUATION"), diagnosticFactors };
   }
 
   const evaluatorImpact = evaluation.externalImpact.category;

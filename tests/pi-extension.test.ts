@@ -58,9 +58,9 @@ test("extension selects the controlled Bash implementation by default and honors
   }
 });
 
-test("incoming Pi prompt establishes objective before it appears in the session branch", () => {
-  assert.equal(objectiveFromIncomingPrompt([], "Investigate why tests are failing"), "Investigate why tests are failing");
-  assert.equal(objectiveFromIncomingPrompt([], "Hello"), null);
+test("incoming Pi prompt is preserved as user context before it appears in the session branch", () => {
+  assert.ok(objectiveFromIncomingPrompt([], "Investigate why tests are failing")?.includes("Investigate why tests are failing"));
+  assert.ok(objectiveFromIncomingPrompt([], "Hello")?.includes("Hello"));
 });
 
 test("Pi lifecycle hooks start, transition, and invalidate process-local task state", () => {

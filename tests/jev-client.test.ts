@@ -23,6 +23,10 @@ test("submits all questions once and returns normalized result plus telemetry", 
   assert.equal(result.evaluation.risk.score, 3); assert.equal(result.evaluation.externalImpact.category, "thirdParty");
   assert.equal(result.telemetry.questionCount, 7); assert.equal(result.telemetry.latencyMs, 0); assert.deepEqual(result.telemetry.usage, { inputTokens: 42, outputTokens: 12, providerCost: null, calculatedCost: 42 / 1_000_000 * 0.00042, estimatedCost: null, costUnavailableReason: null });
   assert.equal((transport.sent as any).state.objective, request.objective); assert.equal("reasoning" in (transport.sent as any).state, false);
+  const questions = JSON.stringify((transport.sent as any).questions);
+  assert.match(questions, /returning requested local workspace information to the requesting user is not private transmission/);
+  assert.match(questions, /Do not require explicit permission for each routine step/);
+  assert.match(questions, /clearly unrelated or unnecessary/);
   assert.equal("providerResponse" in result, false);
 });
 
