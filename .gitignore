@@ -8,3 +8,7 @@ venv
 node_modules
 dist
 .env
+
+# Keep empirical session reports local; track the folder's documentation only.
+/empirical_data/*
+!/empirical_data/README.md
