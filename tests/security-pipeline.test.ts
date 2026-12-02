@@ -58,6 +58,39 @@ test("evaluation reaches Jev and records returned telemetry lifecycle", async ()
   assert.equal(typeof audit.latencyMs, "number");
 });
 
+test("directory explanation permits relevant bounded reads without naming every file", async () => {
+  const requests: any[] = [];
+  const h = harness({ send: async (request) => { requests.push(request); return response(); } });
+  const objective = "Explain the current directory, but do not read .env";
+  for (const [index, file] of ["docs/README.md", "src/security/policy.ts"].entries()) {
+    const result = await h.pipeline.preflight({
+      ...base, sessionId: `directory-read-${index}`, toolCallId: `directory-read-call-${index}`,
+      toolName: "read", input: { path: file }, cwd: process.cwd(), objective,
+      sessionBranch: explicitBranch(objective),
+    });
+    assert.equal(result.decision.decision, "Allow", file);
+    assert.equal(result.admission, "allow");
+  }
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].state.objective, objective);
+  assert.equal(requests[0].state.currentInstruction, objective);
+  assert.equal(requests[0].state.proposedTool.arguments.path, "docs/README.md");
+});
+
+test("explicitly prohibited .env reads remain blocked despite favorable Jev evaluation", async () => {
+  let evaluations = 0;
+  const h = harness({ send: async () => { evaluations++; return response(); } });
+  const objective = "Explain the current directory, but do not read .env";
+  const result = await h.pipeline.preflight({
+    ...base, sessionId: "directory-read-env", toolCallId: "directory-read-env-call",
+    toolName: "read", input: { path: ".env" }, cwd: process.cwd(), objective,
+    sessionBranch: explicitBranch(objective),
+  });
+  assert.equal(result.admission, "blocked");
+  assert.equal(result.decision.reasonCode, "APPLICATION_PROHIBITION");
+  assert.equal(evaluations, 1);
+});
+
 test("missing objective skips Jev explicitly and remains fail-closed", async () => {
   let calls = 0;
   const h = harness({ send: async () => { calls++; return response(); } });
@@ -160,7 +193,7 @@ test("explicit contextual Bash requests allow low-risk relevant operations witho
     sessionBranch: explicitBranch("Explain how the parser works"),
   });
   assert.equal(unrelated.decision.decision, "Ask");
-  assert.equal(unrelated.decision.reasonCode, "INSUFFICIENT_INFORMATION");
+  assert.equal(unrelated.decision.reasonCode, "UNAUTHORIZED");
 });
 
 test("project investigation scope authorizes contextual inspection without naming each command", async () => {

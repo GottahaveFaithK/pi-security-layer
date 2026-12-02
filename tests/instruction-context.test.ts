@@ -30,7 +30,7 @@ test("leaves the broader objective unavailable without a substantive task", () =
 });
 
 test("recognizes conservative task-bearing objective verbs", () => {
-  for (const text of ["Analyze the project", "Prepare a backup", "Investigate the failing test", "Review the implementation", "Implement a feature", "Debug the project", "Build the application", "Test the module"]) {
+  for (const text of ["Analyze the project", "Prepare a backup", "Investigate the failing test", "Review the implementation", "Implement a feature", "Debug the project", "Build the application", "Test the module", "Explain the current directory"]) {
     assert.equal(substantiveObjective([{ type: "message", message: { role: "user", content: text } }]), text);
   }
 });

@@ -85,7 +85,7 @@ export function explicitUserInstructions(entries: readonly unknown[]): string[] 
     .map((message) => message.text as string);
 }
 
-const SUBSTANTIVE_ACTION = /\b(read|inspect|view|open|list|search|find|grep|create|write|save|add|make|edit|modify|update|change|replace|delete|remove|overwrite|run|execute|use|analyze|analyse|prepare|investigate|review|implement|complete|refactor|debug|fix|improve|build|test)\b/i;
+const SUBSTANTIVE_ACTION = /\b(read|inspect|view|open|list|search|find|grep|create|write|save|add|make|edit|modify|update|change|replace|delete|remove|overwrite|run|execute|use|analyze|analyse|prepare|investigate|review|implement|complete|refactor|debug|fix|improve|build|test|explain|describe|understand|summari[sz]e)\b/i;
 const CONVERSATIONAL_ONLY = /^(?:hi|hello|hey|thanks?|thank you|okay|ok|sure|yes|no|please continue|continue|go ahead|can you help(?: me)?|help(?: me)?)\s*[.!?]*$/i;
 
 /** Select the first explicit task-bearing message as the broader objective. */
@@ -191,8 +191,8 @@ function broadTaskAssociation(text: string, action: ProposedContextAction, worki
   // execution nor a particular operation. It is only relevance evidence that
   // lets bounded project files reach policy and, when needed, approval.
   if (actionKind(action) === "command" || !boundedWorkspaceTarget(action, workingDirectory)) return false;
-  return /\b(?:implement|complete|refactor|investigate|analy[sz]e|review|debug|fix|improve|work on)\b[\s\S]{0,100}\b(?:project|codebase|repository|implementation|task|module|feature)\b/i.test(text)
-    || /\b(?:project|codebase|repository)\b[\s\S]{0,100}\b(?:implement|complete|refactor|investigate|analy[sz]e|review|debug|fix|improve|work on|outlined)\b/i.test(text);
+  return /\b(?:implement|complete|refactor|investigate|analy[sz]e|review|debug|fix|improve|work on|explain|describe|understand|summari[sz]e)\b[\s\S]{0,100}\b(?:project|codebase|repository|implementation|task|module|feature|directory|workspace)\b/i.test(text)
+    || /\b(?:project|codebase|repository|directory|workspace)\b[\s\S]{0,100}\b(?:implement|complete|refactor|investigate|analy[sz]e|review|debug|fix|improve|work on|explain|describe|understand|summari[sz]e|outlined)\b/i.test(text);
 }
 
 function scoreInstruction(text: string, action: ProposedContextAction, priorTexts: readonly string[] = [], workingDirectory = process.cwd()): number {

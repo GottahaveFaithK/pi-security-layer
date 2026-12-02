@@ -152,7 +152,7 @@ function metadataFor(input: PipelineInput): ActionMetadata {
   const objective = input.objective?.trim().toLowerCase() ?? "";
   const pathMentioned = candidatePaths.some((value) => objective.includes(path.basename(value).toLowerCase()));
   const relevantObjective = Boolean(objective) && (pathMentioned
-    || /\b(inspect|read|list|search|find|grep|investigate|analyze|analyse|review|debug|implement|complete|refactor|fix|test|build)\b/.test(objective));
+    || /\b(inspect|read|list|search|find|grep|investigate|analyze|analyse|review|debug|implement|complete|refactor|fix|test|build|explain|describe|understand|summari[sz]e)\b/.test(objective));
   const recognizedSafeRead = isReadOnlyTool && clearlyLocal && (!securityTarget || permittedSecurityRead) && !destructive;
   const recognizedConsequentialTool = new Set(["write", "edit"]).has(input.toolName);
   // Bash remains inside the controlled descriptor and contextual evaluation;
@@ -431,12 +431,17 @@ export class SecurityPipeline {
     const taskId = context.getTaskId();
     const instruction = this.instructionSnapshot(input, context);
     const contextFingerprint = instruction.fingerprint;
+    const taskObjective = context.snapshot().objective;
     this.contextFingerprintBySession.set(input.sessionId, contextFingerprint);
     // Non-Bash mutations retain exact instruction-association requirements.
     // Bash may use the established task objective and full evaluator context;
     // explicit constraints remain hard boundaries, while ambiguity is evaluated
     // and can lead to Ask rather than being pre-emptively blocked.
-    if ((input.toolName !== "bash" && ((!input.sessionBranch && this.options.approvalSupported === true)
+    const isConsequentialTool = input.toolName === "write" || input.toolName === "edit";
+    const directoryOverviewRead = new Set(["read", "grep", "find", "ls"]).has(input.toolName)
+      && Boolean(taskObjective)
+      && /\b(explain|describe|understand|summari[sz]e|overview)\b[\s\S]{0,80}\b(directory|project|repository|codebase|workspace)\b/i.test(taskObjective!);
+    if (((isConsequentialTool || (input.toolName !== "bash" && !directoryOverviewRead)) && ((!input.sessionBranch && this.options.approvalSupported === true)
       || (input.sessionBranch && (instruction.status !== "explicit" || instruction.relevance !== "clear"))))
       || (input.toolName === "bash" && instruction.effectiveConstraints.length > 0)) {
       const decision: PolicyDecision = { decision: "Block", reasonCode: "INSUFFICIENT_INFORMATION", explanation: "The current tool call has no clear, non-conflicting explicit user instruction." };
@@ -446,7 +451,6 @@ export class SecurityPipeline {
     }
     // Policy relevance must use the session's recovered objective rather than
     // a stale or missing caller-supplied compatibility field.
-    const taskObjective = context.snapshot().objective;
     let action: ActionMetadata = metadataFor({ ...input, objective: taskObjective });
     let evaluation: NormalizedEvaluation | undefined;
     let telemetry: TelemetryRecord | undefined;
