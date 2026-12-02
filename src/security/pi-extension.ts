@@ -6,6 +6,7 @@ import { isTaskClarification } from "./instruction-context.js";
 import { createSecurityWrappedTool } from "./tool-override.js";
 import { createControlledBashTool } from "./bash-tool.js";
 import { createSelfProtectionPolicy } from "./self-protection.js";
+import { EmpiricalSessionMetrics } from "./empirical-data.js";
 
 /** Replacement definitions intercept Pi's final ToolDefinition.execute() boundary.
  * Bash is executed by the extension-owned descriptor executor, never Pi's
@@ -26,8 +27,10 @@ export function createToolCallHandler() {
 }
 
 export default function securityLayer(pi: ExtensionAPI): void {
+  const metrics = new EmpiricalSessionMetrics(() => process.cwd());
+  const fileAudit = createFileAuditWriter(() => process.cwd());
   const pipeline = new SecurityPipeline({
-    audit: createFileAuditWriter(() => process.cwd()),
+    audit: async (record) => { metrics.observe(record); await fileAudit(record); },
     approvalSupported: true,
     selfProtection: createSelfProtectionPolicy(process.cwd()),
     // The wrapper invokes this with the immutable, final execute() snapshot.
@@ -54,6 +57,7 @@ export default function securityLayer(pi: ExtensionAPI): void {
   pi.on("tool_call", createToolCallHandler());
   pi.on("session_start", (_event, ctx) => {
     const sessionId = ctx.sessionManager.getSessionId();
+    metrics.start(sessionId);
     pipeline.startTask(sessionId, `task-${sessionId}-${++taskSequence}`);
   });
   // Pi has no dedicated task-transition event. New user requests start a new
@@ -67,8 +71,16 @@ export default function securityLayer(pi: ExtensionAPI): void {
     const objective = extractObjective(branch);
     pipeline.transitionTask(sessionId, `task-${sessionId}-${++taskSequence}`, objective);
   });
-  pi.on("session_shutdown", (_event, ctx) => pipeline.invalidateSession(ctx.sessionManager.getSessionId()));
-  pi.on("session_before_switch", (_event, ctx) => pipeline.invalidateSession(ctx.sessionManager.getSessionId()));
+  pi.on("session_shutdown", async (_event, ctx) => {
+    const sessionId = ctx.sessionManager.getSessionId();
+    pipeline.invalidateSession(sessionId);
+    await metrics.finish(sessionId);
+  });
+  pi.on("session_before_switch", async (_event, ctx) => {
+    const sessionId = ctx.sessionManager.getSessionId();
+    pipeline.invalidateSession(sessionId);
+    await metrics.finish(sessionId);
+  });
   pi.on("tool_execution_end", async (event: ToolExecutionEndEvent, ctx: ExtensionContext) => {
     await pipeline.executionEnd({
       sessionId: ctx.sessionManager.getSessionId(), toolCallId: event.toolCallId,
