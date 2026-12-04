@@ -1,7 +1,44 @@
 # Pi Decision Layer
 
-This was a final project for a Agent Engineering Class. The requirements for the project were to pick a core topic, and spend at least 15 hours designing an application or answering a research question that utilizes AI. All uses of AI had to be justified, and had to prove significant benefits over deterministic alternatives. 
+An AI-powered security and authorization layer for the Pi coding agent.
 
-The core topic that I chose was LLM as Judge, and I created a decision layer that evaluates tool calls before they are executed. 30-40 hours were spent on this project, and a detailed report on the architecture, objective, and applicable concepts can be found below or in the main project directory.
+## Overview
 
-[Project Report.pdf](https://github.com/user-attachments/files/35884808/Project.Report.pdf)
+Pi Decision Layer intercepts agent tool calls and evaluates them before execution. It combines deterministic security checks with contextual LLM evaluation to distinguish routine actions from potentially destructive, unauthorized, or sensitive operations.
+
+The goal is to reduce unnecessary approval prompts while maintaining user control over higher-risk actions.
+
+## Features
+
+- **Tool interception:** Evaluates read, write, edit, and bash operations before execution.
+- **Deterministic protection:** Blocks predefined dangerous operations and access to protected paths.
+- **Contextual AI evaluation:** Uses an LLM to assess proposed actions against the user's objectives.
+- **Human approval:** Requests permission for actions that exceed configured risk thresholds.
+- **Fail-closed behavior:** Defaults to blocking or requesting approval when evaluation cannot be completed.
+
+## Architecture
+
+The extension intercepts supported tool calls, applies deterministic security checks, and constructs contextual information for LLM evaluation. Based on the evaluation results and configured thresholds, actions are either permitted, blocked, or presented to the user for approval.
+
+## Documentation
+
+**[Project Report](./Project%20Report.pdf)**
+
+The accompanying report, written by the developer, covers:
+
+- Problem identification and design rationale
+- Application architecture and implementation
+- LLM integration and evaluation methodology
+- Development challenges and architectural changes
+- Testing, results, and known limitations
+- Future improvements
+
+## Limitations
+
+This project is a prototype and is not intended to provide comprehensive system-level security. Dynamically created tools and other execution paths outside the intercepted tool set remain known limitations.
+
+## Development
+
+Built as a Pi extension using TypeScript and an LLM-based evaluation service.
+
+AI-assisted development tools were used throughout the project, including a development harness created by the developer.
